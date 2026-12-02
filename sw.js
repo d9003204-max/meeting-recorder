@@ -1,6 +1,6 @@
 // 會議記錄 PWA：自己的範圍 (./meeting/)，不與「週末去哪玩」共用快取。
 // 同源檔案：網路優先、離線用快取；CDN 上固定版本的程式庫：快取優先。
-const CACHE = "meeting-rec-v1.2.0";
+const CACHE = "meeting-rec-v1.2.1";
 const SHELL = ["./", "index.html", "app.js", "whisper-worker.js", "translate-worker.js", "local-summary.js", "manifest.webmanifest",
   "icons/icon-180.png", "icons/icon-192.png", "icons/favicon-32.png"];
 const CDN_LIBS = ["cdn.jsdelivr.net/npm/@anthropic-ai/sdk@", "cdn.jsdelivr.net/npm/opencc-js@"];

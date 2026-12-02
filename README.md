@@ -3,7 +3,7 @@
 獨立的會議錄音轉寫 App（PWA），純靜態網頁，可直接用 GitHub Pages 發布。
 
 - 網址：`https://d9003204-max.github.io/meeting-recorder/`。用 iPhone Safari 開啟後，按「分享 → 加入主畫面」。
-- 版本：v1.2.0（發行日期 2026-12-02）。版本號寫在 `app.js` 的 `APP_VERSION` / `APP_RELEASED`，Service Worker 快取名稱寫在 `sw.js` 的 `CACHE`。
+- 版本：v1.2.1（發行日期 2026-12-02）。版本號寫在 `app.js` 的 `APP_VERSION` / `APP_RELEASED`，Service Worker 快取名稱寫在 `sw.js` 的 `CACHE`。
 
 ## 功能
 - 一鍵開錄：首頁按「開始錄音」就直接開始錄，不用再按第二次。
