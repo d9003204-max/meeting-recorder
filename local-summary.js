@@ -59,7 +59,7 @@ function sim(a, b) {
   return n / (Math.log(a.set.size + 1) + Math.log(b.set.size + 1));
 }
 
-export function extractiveSummary({ segments, markers = [], attendees = "", duration = 0 }, pick = s => s.zh || s.text) {
+export function extractiveSummary({ segments, markers = [], attendees = "", duration = 0 }, pick = s => s.zh ?? s.text) {
   const S = sentences(segments, pick).filter(s => s.text.replace(/[\s\p{P}]/gu, "").length >= 6);
   for (const s of S) s.set = new Set(s.w);
   const N = S.length;
