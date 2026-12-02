@@ -1,6 +1,8 @@
 // 會議錄音轉寫 — 單頁 PWA。資料全部存在本機 IndexedDB；只有「翻譯／摘要」時才把文字送到 Claude API。
-export const APP_VERSION = "1.0.0";
+export const APP_VERSION = "1.1.0";
 export const APP_RELEASED = "2026-12-02";
+
+import { extractiveSummary } from "./local-summary.js";
 
 const SDK_URL = "https://cdn.jsdelivr.net/npm/@anthropic-ai/sdk@1.9.0/+esm";
 const OPENCC_URL = "https://cdn.jsdelivr.net/npm/opencc-js@1.0.5/dist/umd/cn2t.js";
@@ -30,6 +32,12 @@ const LANGS = [
   { code: "hi-IN", name: "हिन्दी 印地語", whisper: "hindi", mode: "translate" },
   { code: "auto", name: "自動偵測（僅裝置上辨識）", whisper: null, mode: "translate" },
 ];
+// 免金鑰翻譯用的語言代碼（NLLB-200）與模型
+const NLLB = { "yue-Hant-HK": "yue_Hant", "en-US": "eng_Latn", "ja-JP": "jpn_Jpan", "ko-KR": "kor_Hang", "vi-VN": "vie_Latn", "th-TH": "tha_Thai",
+  "id-ID": "ind_Latn", "ms-MY": "zsm_Latn", "fil-PH": "tgl_Latn", "fr-FR": "fra_Latn", "de-DE": "deu_Latn", "es-ES": "spa_Latn", "it-IT": "ita_Latn",
+  "pt-BR": "por_Latn", "ru-RU": "rus_Cyrl", "ar-SA": "arb_Arab", "hi-IN": "hin_Deva" };
+const NLLB_ISO = { eng_Latn: "en", jpn_Jpan: "ja", kor_Hang: "ko", tha_Thai: "th", rus_Cyrl: "ru", arb_Arab: "ar", hin_Deva: "hi" };
+const LOCAL_MT = { en: { model: "Xenova/opus-mt-en-zh", size: "約 100 MB" }, multi: { model: "Xenova/nllb-200-distilled-600M", size: "約 600 MB 以上" } };
 const langOf = code => LANGS.find(l => l.code === code) || LANGS[0];
 
 const MODELS = [
@@ -48,7 +56,7 @@ const BITRATES = [
 ];
 
 // ---------- 設定 ----------
-const DEFAULTS = { apiKey: "", model: "claude-opus-5-5", lang: "zh-TW", bitrate: 24000, liveSR: true, autoProcess: true,
+const DEFAULTS = { engine: "auto", apiKey: "", model: "claude-opus-5-5", lang: "zh-TW", bitrate: 24000, liveSR: true, autoProcess: true,
   whisperModel: "onnx-community/whisper-base", glossary: "", theme: "auto", sort: "date-desc", recentLocs: [] };
 function loadSettings() { try { return { ...DEFAULTS, ...JSON.parse(localStorage.getItem("mr.settings") || "{}") }; } catch { return { ...DEFAULTS }; } }
 let S = loadSettings();
@@ -163,6 +171,7 @@ $("#importBtn").onclick = () => $("#fileIn").click();
 
 async function route() {
   if (cleanup) { const c = cleanup; cleanup = null; await c(); }
+  $("#overlay").innerHTML = "";
   const h = location.hash || "#/";
   const [, page, id] = h.split("/");
   const home = !page;
@@ -188,7 +197,6 @@ async function renderList() {
         <option value="loc">地點分組</option>
       </select>
     </div>
-    ${!S.apiKey ? `<div class="notice info">尚未設定 Claude API 金鑰：可以錄音與轉文字，但「翻譯成中文」與「重點摘要」需要金鑰。<a href="#/settings">前往設定</a></div>` : ""}
     <div id="list"></div>
     <div class="storage" id="storage"></div>
     <div class="about noprint"><img src="icons/icon-192.png" alt=""><br><b>會議記錄</b> v${APP_VERSION}　發行日期 ${APP_RELEASED}</div>`;
@@ -465,16 +473,17 @@ async function renderDetail(idWithQ) {
     const sm = m.summary; if (!sm) return "";
     const refs = arr => (arr || []).map(r => segById.get(r)).filter(Boolean);
     const refBtns = arr => { const v = refs(arr); return v.length ? v.slice(0, 4).map(s => `<button class="ref" data-seek="${s.id}">${fmtT(s.t)}</button>`).join("") : `<span class="noref">⚠ 未找到出處，請核對</span>`; };
+    const ext = sm.method === "extractive";
     const list = (title, icon, items) => items?.length ? `<h3>${icon} ${title}</h3><ol>${items.map(k => `<li>${esc(k.text)}${refBtns(k.refs)}</li>`).join("")}</ol>` : "";
     return `<section class="card summary" id="summary">
       ${sm.overview ? `<h3>📌 會議摘要</h3><div class="overview">${esc(sm.overview)}</div>` : ""}
-      ${list("重點結論", "🔑", sm.keyPoints)}
+      ${list(ext ? "重點摘錄（原文句子）" : "重點結論", "🔑", sm.keyPoints)}
       ${list("決議事項", "✅", sm.decisions)}
       ${sm.actionItems?.length ? `<h3>📝 待辦事項</h3><ul class="todo">${sm.actionItems.map((a, i) => `<li class="${a.done ? "done" : ""}"><input type="checkbox" data-todo="${i}" ${a.done ? "checked" : ""} aria-label="完成">
         <div><span class="task">${esc(a.task)}</span>${refBtns(a.refs)}<div class="who">負責：${esc(a.owner || "未提及")}　期限：${esc(a.due || "未提及")}</div></div></li>`).join("")}</ul>` : ""}
       ${list("待確認／未決問題", "❓", sm.openQuestions)}
       ${sm.keywords?.length ? `<h3>🏷️ 關鍵詞</h3><div class="kw">${sm.keywords.map(k => `<span class="chip">${esc(k)}</span>`).join("")}</div>` : ""}
-      <div class="aiinfo">由 ${esc(sm.model || "")} 於 ${sm.at ? fmtDate(sm.at) : ""} 依逐字稿整理；每項重點皆附原文時間點，點選可對照錄音。AI 整理僅供參考，重要決議請以錄音為準。</div>
+      <div class="aiinfo">${ext ? "免費模式：重點、決議、待辦都是從逐字稿「直接摘錄」的原句，依關鍵詞統計與常見說法挑選，不經改寫，所以不會編造內容，但可能漏掉部分重點，請搭配錄音確認。點時間可跳到原文。" : `由 ${esc(sm.model || "")} 於 ${sm.at ? fmtDate(sm.at) : ""} 依逐字稿整理；每項重點皆附原文時間點，點選可對照錄音。AI 整理僅供參考，重要決議請以錄音為準。`}</div>
     </section>`;
   }
 
@@ -597,7 +606,7 @@ async function renderDetail(idWithQ) {
   draw();
   if (q === "auto=1") {
     history.replaceState(null, "", `#/m/${id}`);
-    if (S.autoProcess && (m.segments?.length ? S.apiKey : true)) {
+    if (S.autoProcess) {
       const r = await processMeeting(m, {}); if (r) { m = r; tab = m.segments?.some(s => s.zh) ? "zh" : "orig"; draw(); }
     }
   }
@@ -621,11 +630,14 @@ async function processMeeting(m, { forceWhisper = false, summaryOnly = false } =
   const needWhisper = forceWhisper || !m.segments?.length;
   const steps = [];
   if (needWhisper && !summaryOnly) steps.push(["asr", "裝置上語音辨識（音訊不上傳）"]);
-  if (S.apiKey) {
+  const useClaude = !!S.apiKey && S.engine !== "local";
+  if (useClaude) {
     if (!summaryOnly) steps.push(["tr", L.mode === "polish" ? "校對中文逐字稿（繁體、標點）" : "逐段翻譯成繁體中文"]);
     steps.push(["sum", "整理重點結論、決議與待辦"]);
-  } else if (!summaryOnly) steps.push(["cc", "轉成繁體中文"]);
-  if (summaryOnly && !S.apiKey) { alert("產生重點摘要需要 Claude API 金鑰，請到設定填寫。"); return null; }
+  } else {
+    if (!summaryOnly) steps.push(["ltr", L.mode === "polish" ? "轉成繁體中文" : "在手機上翻譯成繁體中文（免費）"]);
+    steps.push(["lsum", "摘錄重點、決議與待辦（直接引用原文）"]);
+  }
 
   let cancelled = false, worker = null, aborter = null;
   const close = sheet(`<h3>處理中</h3><div class="small muted">請保持畫面開啟。處理完成會自動顯示結果。</div>
@@ -645,6 +657,8 @@ async function processMeeting(m, { forceWhisper = false, summaryOnly = false } =
       stepOn("asr"); prog(0, "讀取錄音…");
       const blob = await DB.getAudio(m.id); if (!blob) throw new Error("找不到錄音檔");
       const audio = await decodeTo16k(blob);
+      const wm = WHISPER_MODELS.find(w => w.id === S.whisperModel);
+      if (!confirmDownload(S.whisperModel, `語音辨識模型（${wm ? wm.name.match(/約 \d+MB/)?.[0] || "" : ""}）`)) { close(); return null; }
       prog(0, "載入辨識模型（第一次需下載，之後可離線使用）…");
       const segs = await new Promise((res, rej) => {
         worker = new Worker(new URL("whisper-worker.js", import.meta.url), { type: "module" });
@@ -674,14 +688,20 @@ async function processMeeting(m, { forceWhisper = false, summaryOnly = false } =
     }
     if (cancelled) return null;
 
-    // 2. 沒有金鑰：只做繁體轉換
-    if (!S.apiKey) {
+    // 2. 免費模式（不需金鑰）：手機上翻譯 + 擷取式重點
+    if (!useClaude) {
       if (!summaryOnly) {
-        stepOn("cc"); prog(0.5, "轉換繁體…");
-        if (L.whisper === "chinese") for (const s of work.segments) s.text = await toTW(s.text);
+        stepOn("ltr");
+        if (L.mode === "polish") { prog(0.5, "轉換繁體…"); for (const s of work.segments) s.text = await toTW(s.text); }
+        else work.translatedBy = await localTranslate(work, L, prog, w => { worker = w; }, () => cancelled);
         await DB.put(work);
       }
-      close(); toast("已完成轉文字。設定 Claude API 金鑰後可翻譯並產生重點摘要。", 4500);
+      if (cancelled) return null;
+      stepOn("lsum"); prog(0.95, "摘錄重點…");
+      const sm = extractiveSummary({ segments: work.segments, markers: work.markers, attendees: work.attendees, duration: work.duration });
+      work.summary = { ...sm, method: "extractive", model: "手機上擷取式摘要", at: new Date().toISOString() };
+      await DB.put(work);
+      prog(1, "完成"); close(); toast("完成！免費模式：翻譯在手機上進行，重點直接摘錄原文。", 4000);
       return work;
     }
 
@@ -734,6 +754,100 @@ async function processMeeting(m, { forceWhisper = false, summaryOnly = false } =
     try { worker?.terminate(); } catch {}
     try { wakeLock?.release(); } catch {}
   }
+}
+
+// ---------- 免金鑰翻譯 ----------
+function confirmDownload(key, label) {
+  try { if (localStorage.getItem("mr.dl." + key)) return true; } catch {}
+  const ok = confirm(`第一次使用需要下載${label}到手機，之後就可以離線使用。\n建議先連上 Wi-Fi。要繼續嗎？`);
+  if (ok) try { localStorage.setItem("mr.dl." + key, "1"); } catch {}
+  return ok;
+}
+function detectNllb(text) {
+  if (/[\u3040-\u30ff]/.test(text)) return "jpn_Jpan"; if (/[\uac00-\ud7af]/.test(text)) return "kor_Hang";
+  if (/[\u0e00-\u0e7f]/.test(text)) return "tha_Thai"; if (/[\u0400-\u04ff]/.test(text)) return "rus_Cyrl";
+  if (/[\u0600-\u06ff]/.test(text)) return "arb_Arab"; if (/[\u0900-\u097f]/.test(text)) return "hin_Deva";
+  const han = (text.match(/[\u4e00-\u9fff]/g) || []).length;
+  return han > text.length * 0.3 ? "zho" : "eng_Latn";
+}
+// 翻譯模型一次只處理一句：長段落先依標點切開
+function splitForMT(text) {
+  const parts = text.split(/(?<=[.!?。！？；;])\s*/).map(x => x.trim()).filter(Boolean);
+  const out = [];
+  for (const p of parts) {
+    if (p.length <= 220) { out.push(p); continue; }
+    let cur = ""; for (const b of p.split(/(?<=[,，、])\s*/)) { if (cur && (cur + " " + b).length > 220) { out.push(cur); cur = ""; } cur = cur ? cur + " " + b : b; }
+    if (cur) out.push(cur);
+  }
+  return out.length ? out : [text];
+}
+async function builtinTranslate(pieces, iso, prog, isCancelled) {
+  // Chrome 等瀏覽器內建的翻譯（快、免下載大模型）；iPhone Safari 目前沒有，會改用下方的手機模型
+  if (!("Translator" in self) || !iso) return null;
+  const av = await self.Translator.availability({ sourceLanguage: iso, targetLanguage: "zh" });
+  if (av === "unavailable") return null;
+  const t = await self.Translator.create({ sourceLanguage: iso, targetLanguage: "zh",
+    monitor(m) { m.addEventListener("downloadprogress", e => prog(e.loaded * 0.99, "下載瀏覽器內建翻譯…")); } });
+  const out = [];
+  for (let i = 0; i < pieces.length; i++) {
+    if (isCancelled()) throw new Error("cancelled");
+    out.push(await t.translate(pieces[i]));
+    prog((i + 1) / pieces.length, `翻譯中… ${i + 1} / ${pieces.length} 句`);
+  }
+  try { t.destroy(); } catch {}
+  return out;
+}
+function runMT(model, pieces, src, prog, setWorker) {
+  return new Promise((res, rej) => {
+    const w = new Worker(new URL("translate-worker.js", import.meta.url), { type: "module" }); setWorker(w);
+    const files = {};
+    w.onmessage = e => {
+      const d = e.data;
+      if (d.type === "load" && d.p?.status === "progress" && d.p.total) {
+        files[d.p.file] = [d.p.loaded, d.p.total];
+        const [l, t] = Object.values(files).reduce((a, [x, y]) => [a[0] + x, a[1] + y], [0, 0]);
+        prog(l / t * 0.999, `下載翻譯模型 ${fmtSize(l)} / ${fmtSize(t)}`);
+      } else if (d.type === "ready") prog(0, "翻譯中…");
+      else if (d.type === "progress") prog(d.done / d.total, `翻譯中… ${d.done} / ${d.total} 句`);
+      else if (d.type === "done") { w.terminate(); res(d.out); }
+      else if (d.type === "error") { w.terminate(); rej(new Error("手機上翻譯失敗：" + d.message)); }
+    };
+    w.onerror = e => { w.terminate(); rej(new Error("無法啟動翻譯：" + (e.message || "瀏覽器不支援"))); };
+    w.postMessage({ type: "translate", texts: pieces, model, src, tgt: src ? "zho_Hans" : undefined });
+  });
+}
+async function localTranslate(work, L, prog, setWorker, isCancelled) {
+  let src = NLLB[L.code];
+  if (!src) src = detectNllb(work.segments.map(s => s.text).join(" ").slice(0, 3000));
+  if (src === "zho") { for (const s of work.segments) s.zh = await toTW(s.text); return "opencc"; }
+  const pieces = [], owner = [];
+  work.segments.forEach((s, i) => { for (const p of splitForMT(s.text)) { pieces.push(p); owner.push(i); } });
+  const iso = NLLB_ISO[src] || (L.code !== "auto" ? L.code.split("-")[0] : null);
+  let out = null, engine = "browser";
+  try { out = await builtinTranslate(pieces, iso, prog, isCancelled); } catch (e) { if (e.message === "cancelled") throw e; out = null; }
+  if (!out) {
+    const isEn = src === "eng_Latn";
+    let cfg = isEn ? LOCAL_MT.en : LOCAL_MT.multi;
+    if (!confirmDownload(cfg.model, `翻譯模型（${cfg.size}）`)) throw new Error("cancelled");
+    try { out = await runMT(cfg.model, pieces, isEn ? null : src, prog, setWorker); }
+    catch (e) {
+      if (!isEn || isCancelled()) throw e;
+      cfg = LOCAL_MT.multi;                              // 英文小模型失敗時改用多語模型
+      if (!confirmDownload(cfg.model, `翻譯模型（${cfg.size}）`)) throw new Error("cancelled");
+      out = await runMT(cfg.model, pieces, src, prog, setWorker);
+    }
+    engine = cfg.model;
+  }
+  if (isCancelled()) throw new Error("cancelled");
+  const per = work.segments.map(() => []);
+  out.forEach((t, k) => per[owner[k]].push(t || ""));
+  for (let i = 0; i < work.segments.length; i++) {
+    const s = work.segments[i];
+    let zh = per[i].join("").replace(/(.{2,24}?)\1{3,}/gu, "$1").trim();
+    // 防呆：譯文異常（空白或長度暴增，常是模型重複輸出）就標為未翻譯，不硬塞
+    if (zh && zh.length <= s.text.length * 2 + 20) s.zh = await toTW(zh); else delete s.zh;
+  }
+  return engine;
 }
 
 async function decodeTo16k(blob) {
@@ -921,7 +1035,17 @@ function exportSheet(m, audio) {
 async function renderSettings() {
   $("#barTitle").textContent = "設定";
   view.innerHTML = `
-    <h2 class="sec">AI 翻譯與摘要（Claude）</h2>
+    <h2 class="sec">翻譯與重點摘要</h2>
+    <section class="card" style="padding:14px 16px">
+      <label class="f" style="margin-top:0" for="sEngine">處理方式</label>
+      <select class="input" id="sEngine">
+        <option value="auto">自動：有填 Claude 金鑰就用 Claude，沒有就用免費模式</option>
+        <option value="local">一律用免費模式（不需金鑰）</option>
+      </select>
+      <div class="small muted" style="margin-top:6px"><b>免費模式</b>：不需金鑰、不用付費，翻譯在手機上進行（第一次要下載翻譯模型，英文約 100 MB、其他語言約 600 MB 以上）。重點摘要是從逐字稿直接摘錄原句，不會編造內容；翻譯比 Claude 生硬，摘要也不會歸納改寫。</div>
+    </section>
+
+    <h2 class="sec">進階：Claude API（選填，翻譯更通順、摘要會歸納整理）</h2>
     <section class="card" style="padding:14px 16px">
       <label class="f" style="margin-top:0" for="sKey">Claude API 金鑰</label>
       <div class="inline-in"><input class="input mono" id="sKey" type="password" autocomplete="off" placeholder="sk-ant-…" value="${esc(S.apiKey)}">
@@ -963,10 +1087,10 @@ async function renderSettings() {
     </section>
 
     <div class="about"><img src="icons/icon-192.png" alt=""><br><b>會議記錄</b>　版本 v${APP_VERSION}<br>發行日期 ${APP_RELEASED}<br>
-      <span class="small">錄音存於本機・裝置上語音辨識・Claude 翻譯摘要</span></div>`;
-  $("#sModel").value = S.model; $("#sLang").value = S.lang; $("#sBit").value = String(S.bitrate); $("#sWhisper").value = S.whisperModel; $("#sTheme").value = S.theme;
+      <span class="small">錄音存於本機・手機上語音辨識與翻譯・免金鑰也能用</span></div>`;
+  $("#sEngine").value = S.engine; $("#sModel").value = S.model; $("#sLang").value = S.lang; $("#sBit").value = String(S.bitrate); $("#sWhisper").value = S.whisperModel; $("#sTheme").value = S.theme;
   const bindV = (sel, key, conv = v => v) => $(sel).onchange = e => { S[key] = conv(e.target.type === "checkbox" ? e.target.checked : e.target.value); saveSettings(); };
-  bindV("#sKey", "apiKey", v => v.trim()); bindV("#sModel", "model"); bindV("#sGloss", "glossary"); bindV("#sLang", "lang"); bindV("#sBit", "bitrate", Number);
+  bindV("#sEngine", "engine"); bindV("#sKey", "apiKey", v => v.trim()); bindV("#sModel", "model"); bindV("#sGloss", "glossary"); bindV("#sLang", "lang"); bindV("#sBit", "bitrate", Number);
   bindV("#sWhisper", "whisperModel"); bindV("#sAuto", "autoProcess"); bindV("#sLive", "liveSR"); bindV("#sTheme", "theme");
   $("#sTest").onclick = async () => {
     S.apiKey = $("#sKey").value.trim(); saveSettings(); if (!S.apiKey) { toast("請先輸入金鑰"); return; }
