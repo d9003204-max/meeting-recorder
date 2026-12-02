@@ -1,5 +1,5 @@
 // 會議錄音轉寫 — 單頁 PWA。資料全部存在本機 IndexedDB；只有「翻譯／摘要」時才把文字送到 Claude API。
-export const APP_VERSION = "1.2.0";
+export const APP_VERSION = "1.2.1";
 export const APP_RELEASED = "2026-12-02";
 
 import { extractiveSummary } from "./local-summary.js";
@@ -59,6 +59,11 @@ const statsLabel = m => (m.langStats?.length ? m.langStats.map(x => `${langName(
 // 免金鑰翻譯用的語言代碼（NLLB-200）與模型
 const NLLB = { en: "eng_Latn", ja: "jpn_Jpan", ko: "kor_Hang", vi: "vie_Latn", th: "tha_Thai", id: "ind_Latn", ms: "zsm_Latn", fil: "tgl_Latn",
   fr: "fra_Latn", de: "deu_Latn", es: "spa_Latn", it: "ita_Latn", pt: "por_Latn", ru: "rus_Cyrl", ar: "arb_Arab", hi: "hin_Deva" };
+const IS_IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+// iPhone 記憶體有限：其他語言先用小模型翻成英文，再翻成中文（一次只載入一個約 100MB 的模型）
+const OPUS_TO_EN = { ja: "Xenova/opus-mt-ja-en", ko: "Xenova/opus-mt-ko-en", vi: "Xenova/opus-mt-vi-en", id: "Xenova/opus-mt-id-en", th: "Xenova/opus-mt-th-en",
+  fr: "Xenova/opus-mt-fr-en", de: "Xenova/opus-mt-de-en", es: "Xenova/opus-mt-es-en", it: "Xenova/opus-mt-it-en", ru: "Xenova/opus-mt-ru-en",
+  ar: "Xenova/opus-mt-ar-en", hi: "Xenova/opus-mt-hi-en" };
 const LOCAL_MT = { en: { model: "Xenova/opus-mt-en-zh", size: "約 100 MB" }, multi: { model: "Xenova/nllb-200-distilled-600M", size: "約 600 MB 以上" } };
 const langOf = code => LANGS.find(l => l.code === code) || LANGS[0];
 
@@ -68,8 +73,9 @@ const MODELS = [
   { id: "claude-haiku-5-5", name: "Claude Haiku 5.5（最快、最省）" },
 ];
 const WHISPER_MODELS = [
-  { id: "onnx-community/whisper-base", name: "標準（約 80MB，較快）" },
-  { id: "onnx-community/whisper-small", name: "精準（約 250MB，較慢）" },
+  { id: "onnx-community/whisper-tiny", name: "省記憶體（約 40MB，準確度較低）" },
+  { id: "onnx-community/whisper-base", name: "標準（約 80MB，建議）" },
+  { id: "onnx-community/whisper-small", name: "精準（約 250MB，iPhone 可能記憶體不足）" },
 ];
 const BITRATES = [
   { v: 16000, name: "精簡 16 kbps（約 7 MB／小時）" },
@@ -113,6 +119,12 @@ const DB = {
   getAudio: id => tx("audio", "readonly", s => req(s.get(id))),
   putAudio: (id, blob) => tx("audio", "readwrite", s => s.put(blob, id)),
 };
+
+// ---------- 當機保護 ----------
+// 處理前記下「正在做什麼」；如果 Safari 因記憶體不足當掉，下次開啟就知道，不會自動再跑一次而一直當掉。
+const BUSY_KEY = "mr.busy";
+function setBusy(id, step) { try { localStorage.setItem(BUSY_KEY, JSON.stringify({ id, step, at: Date.now() })); } catch {} }
+function clearBusy() { try { localStorage.removeItem(BUSY_KEY); } catch {} }
 
 // ---------- 小工具 ----------
 const $ = (sel, el = document) => el.querySelector(sel);
@@ -234,6 +246,7 @@ async function renderList() {
         <option value="loc">地點分組</option>
       </select>
     </div>
+    ${IS_IOS && !navigator.standalone && !localStorage.getItem("mr.hideA2HS") ? `<div class="notice info" id="a2hs">建議用 <b>Safari</b> 開啟本頁，再按「分享 → 加入主畫面」，從桌面圖示使用：記憶體較充足、不易當掉，資料也不會跟其他 App 的瀏覽器分開。 <a href="#" id="a2hsX">不再顯示</a></div>` : ""}
     <div id="list"></div>
     <div class="storage" id="storage"></div>
     <div class="about noprint"><img src="icons/icon-192.png" alt=""><br><b>會議記錄</b> v${APP_VERSION}　發行日期 ${APP_RELEASED}</div>`;
@@ -272,6 +285,7 @@ async function renderList() {
   };
   draw();
   $("#q").oninput = e => { searchQ = e.target.value; draw(); };
+  $("#a2hsX") && ($("#a2hsX").onclick = e => { e.preventDefault(); try { localStorage.setItem("mr.hideA2HS", "1"); } catch {} $("#a2hs").remove(); });
   $("#sort").onchange = e => { S.sort = e.target.value; saveSettings(); draw(); };
   if (navigator.storage?.estimate) navigator.storage.estimate().then(e => {
     const total = all.reduce((n, m) => n + (m.size || 0), 0);
@@ -595,6 +609,11 @@ async function renderDetail(idWithQ) {
           <button class="btn" id="moreBtn">⋯ 更多</button>
         </div>
         ${needTr ? `<div class="notice info">偵測到${[...new Set(segsAll.filter(s => s.lang !== "zh").map(s => langName(s.lang)))].join("、")}內容，按「翻譯成中文」會把外語段落翻成中文，重點與會議記錄也會同時列出原文和中文。</div>` : ""}
+        ${m.crash ? `<div class="notice" id="crashBox"><b>上次${m.crash.step === "tr" ? "翻譯" : "轉文字"}時 App 當掉了</b>，通常是手機記憶體不足。已停止自動處理，避免一直當掉。<br>
+          建議：用 Safari 或主畫面圖示開啟（不要在 LINE 等 App 裡的瀏覽器）、先關掉其他 App 再試。
+          <div class="row" style="margin-top:8px">${m.crash.step === "tr"
+            ? `<button class="btn sm" data-crash="sum">不翻譯，只整理重點</button>`
+            : `<button class="btn sm" data-crash="tiny">改用省記憶體模式重試</button>`}<button class="btn sm" data-crash="x">關閉提示</button></div></div>` : ""}
         ${m.recovered ? `<div class="notice">這段錄音在上次 App 關閉時被自動救回，結尾可能少幾秒。</div>` : ""}
       </section>
       ${summaryHTML()}
@@ -630,6 +649,12 @@ async function renderDetail(idWithQ) {
     });
     const run = opts => processMeeting(m, opts).then(r => { if (r) { m = r; tab = defaultTab(); draw(); $("#summary")?.scrollIntoView({ behavior: "smooth" }); } });
     $("#goAll") && ($("#goAll").onclick = () => run({ auto: true }));
+    view.querySelectorAll("[data-crash]").forEach(b => b.onclick = async () => {
+      const a = b.dataset.crash; delete m.crash; await save();
+      if (a === "tiny") { S.whisperModel = "onnx-community/whisper-tiny"; saveSettings(); toast("已改用省記憶體辨識模型"); run({ asr: true, summary: true }); }
+      else if (a === "sum") run({ summary: true });
+      else draw();
+    });
     $("#goTr") && ($("#goTr").onclick = () => run({ translate: true, summary: true }));
     $("#goSum") && ($("#goSum").onclick = () => run({ summary: true }));
     $("#exportBtn").onclick = () => exportSheet(m, blob);
@@ -687,7 +712,7 @@ async function renderDetail(idWithQ) {
   draw();
   if (q === "auto=1") {
     history.replaceState(null, "", `#/m/${id}`);
-    if (S.autoProcess) {
+    if (S.autoProcess && !m.crash) {
       const r = await processMeeting(m, { auto: true }); if (r) { m = r; tab = defaultTab(); draw(); }
     }
   }
@@ -729,31 +754,49 @@ async function processMeeting(m, { auto = false, asr = false, translate = false,
 
   try {
     const work = structuredClone(m);
+    if (work.crash) { delete work.crash; m.crash = undefined; }
     // 1. 語音辨識（自動偵測語言時不指定語言，讓模型自己判斷）
     if (doAsr) {
       stepOn("asr"); prog(0, "讀取錄音…");
       const blob = await DB.getAudio(m.id); if (!blob) throw new Error("找不到錄音檔");
       const wm = WHISPER_MODELS.find(w => w.id === S.whisperModel);
       if (!confirmDownload(S.whisperModel, `語音辨識模型（${wm ? wm.name.match(/約 \d+MB/)?.[0] || "" : ""}）`)) { close(); return null; }
-      const audio = await decodeTo16k(blob);
+      setBusy(m.id, "asr");
+      prog(0, "讀取錄音…");
+      let audio = await decodeTo16k(blob);
       prog(0, "載入辨識模型（第一次需下載，之後可離線使用）…");
-      const segs = await new Promise((res, rej) => {
-        worker = new Worker(new URL("whisper-worker.js", import.meta.url), { type: "module" });
-        const files = {};
-        worker.onmessage = e => {
-          const d = e.data;
-          if (d.type === "load" && d.p?.status === "progress" && d.p.total) {
-            files[d.p.file] = [d.p.loaded, d.p.total];
-            const [l, t] = Object.values(files).reduce((a, [x, y]) => [a[0] + x, a[1] + y], [0, 0]);
-            prog(l / t * 0.999, `下載辨識模型 ${fmtSize(l)} / ${fmtSize(t)}`);
-          } else if (d.type === "ready") prog(0, "辨識中…");
-          else if (d.type === "progress") prog(d.done / d.total, `辨識中… ${fmtT(d.done / 16000)} / ${fmtT(d.total / 16000)}`);
-          else if (d.type === "done") res(d.segments);
-          else if (d.type === "error") rej(new Error("手機上辨識失敗：" + d.message));
-        };
-        worker.onerror = e => rej(new Error("無法啟動辨識：" + (e.message || "瀏覽器不支援")));
-        worker.postMessage({ type: "run", audio, model: S.whisperModel, language: L.whisper }, [audio.buffer]);
-      });
+      worker = new Worker(new URL("whisper-worker.js", import.meta.url), { type: "module" });
+      const files = {}; let waiting = null;
+      worker.onmessage = e => {
+        const d = e.data;
+        if (d.type === "load" && d.p?.status === "progress" && d.p.total) {
+          files[d.p.file] = [d.p.loaded, d.p.total];
+          const [l, t] = Object.values(files).reduce((a, [x, y]) => [a[0] + x, a[1] + y], [0, 0]);
+          prog(l / t * 0.999, `下載辨識模型 ${fmtSize(l)} / ${fmtSize(t)}`);
+        } else if (d.type === "ready" || d.type === "chunk-done") { const w = waiting; waiting = null; w?.res(d); }
+        else if (d.type === "error") { const w = waiting; waiting = null; w?.rej(new Error("手機上辨識失敗：" + d.message)); }
+      };
+      worker.onerror = e => { const w = waiting; waiting = null; w?.rej(new Error("無法載入辨識程式：" + (e.message || "請確認網路連線後再試"))); };
+      const ask = (msg, transfer) => new Promise((res, rej) => { waiting = { res, rej }; worker.postMessage(msg, transfer || []); });
+      await ask({ type: "load", model: S.whisperModel });
+      // 一次只送約 28 秒給模型；在最安靜的地方切開，太安靜（沒人說話）的段落直接略過，避免模型「編造」文字
+      const SR16 = 16000, WIN = 28 * SR16, total = audio.length;
+      const noise = Math.max(0.002, Math.min(0.01, rmsOf(audio, 0, total, 50) * 0.12));
+      const segs = []; let pos = 0, n = 0;
+      prog(0, "辨識中…");
+      while (pos < total) {
+        if (cancelled) return null;
+        let end = Math.min(total, pos + WIN);
+        if (end < total) end = quietestCut(audio, end - 4 * SR16, end);
+        if (rmsOf(audio, pos, end, 4) > noise) {
+          const slice = audio.slice(pos, end);
+          const r = await ask({ type: "chunk", id: n++, audio: slice, offset: pos / SR16, language: L.whisper }, [slice.buffer]);
+          segs.push(...r.segments);
+        }
+        pos = end;
+        prog(pos / total, `辨識中… ${fmtT(pos / SR16)} / ${fmtT(total / SR16)}`);
+      }
+      audio = null;
       worker.terminate(); worker = null;
       if (cancelled) return null;
       const cleaned = cleanSegments(segs);
@@ -763,7 +806,7 @@ async function processMeeting(m, { auto = false, asr = false, translate = false,
         const text = lang === "zh" && m.lang !== "cmn-Hans-CN" ? await toTW(s.text) : s.text;
         work.segments.push({ id: i + 1, t: s.t, end: s.end, text, lang });
       }
-      work.engine = "whisper"; delete work.summary; work.polished = false;
+      work.engine = "whisper"; delete work.summary; work.polished = false; delete work.crash;
       if (!work.segments.length) throw new Error("沒有辨識到任何語音（可能是錄音太小聲或沒有聲音）。");
     }
     for (const s of work.segments) if (!s.lang) s.lang = detectSegLang(s.text, work.lang);
@@ -780,6 +823,7 @@ async function processMeeting(m, { auto = false, asr = false, translate = false,
     const wantPolish = useClaude && summary && !foreign && !work.polished;
     if (wantTr || wantPolish) {
       addStep("tr", foreign ? "翻譯成中文" : "校對中文逐字稿（標點、用語）"); stepOn("tr");
+      if (!useClaude) setBusy(m.id, "tr");
       if (useClaude) { await claudeTranslate(work, call, prog); work.translatedBy = S.model; work.polished = true; }
       else work.translatedBy = await localTranslate(work, prog, w => { worker = w; }, () => cancelled);
       await DB.put(work);
@@ -824,6 +868,7 @@ async function processMeeting(m, { auto = false, asr = false, translate = false,
   } finally {
     try { worker?.terminate(); } catch {}
     try { wakeLock?.release(); } catch {}
+    clearBusy();
   }
 }
 
@@ -895,7 +940,7 @@ function runMT(model, pieces, src, prog, setWorker) {
       else if (d.type === "done") { w.terminate(); res(d.out); }
       else if (d.type === "error") { w.terminate(); rej(new Error("手機上翻譯失敗：" + d.message)); }
     };
-    w.onerror = e => { w.terminate(); rej(new Error("無法啟動翻譯：" + (e.message || "瀏覽器不支援"))); };
+    w.onerror = e => { w.terminate(); rej(new Error("無法載入翻譯程式：" + (e.message || "請確認網路連線後再試"))); };
     w.postMessage({ type: "translate", texts: pieces, model, src, tgt: src ? "zho_Hans" : undefined });
   });
 }
@@ -913,6 +958,16 @@ async function localTranslate(work, prog, setWorker, isCancelled) {
     segs.forEach((s, i) => { for (const piece of splitForMT(s.text)) { pieces.push(piece); owner.push(i); } });
     let out = null, engine = "browser";
     try { out = await builtinTranslate(pieces, lang, p2, isCancelled); } catch (e) { if (e.message === "cancelled") throw e; out = null; }
+    if (!out && lang !== "en" && (IS_IOS || !NLLB[lang])) {
+      // iPhone：外語 → 英文 → 中文，兩個小模型輪流載入，避免記憶體不足
+      const m1 = OPUS_TO_EN[lang];
+      if (!m1) throw new Error(`${langName(lang)}在 iPhone 上無法離線翻譯（模型太大）。可在設定填入 Claude 金鑰來翻譯。`);
+      if (!confirmDownload(m1, `${langName(lang)}翻譯模型（約 100 MB）`) || !confirmDownload(LOCAL_MT.en.model, `英文翻譯模型（約 100 MB）`)) throw new Error("cancelled");
+      const en = await runMT(m1, pieces, null, (x, t) => p2(x * 0.5, `${langName(lang)}→英文 ${t}`), setWorker);
+      if (isCancelled()) throw new Error("cancelled");
+      out = await runMT(LOCAL_MT.en.model, en.map(x => x || " "), null, (x, t) => p2(0.5 + x * 0.5, `英文→中文 ${t}`), setWorker);
+      engine = `${m1} → ${LOCAL_MT.en.model}`;
+    }
     if (!out) {
       const src = NLLB[lang]; if (!src) continue;          // 不支援的語言：保持未翻譯
       const isEn = lang === "en";
@@ -941,15 +996,34 @@ async function localTranslate(work, prog, setWorker, isCancelled) {
   return [...engines].join(", ") || "opencc";
 }
 
+// 解碼成 16kHz 單聲道。直接讓解碼器輸出 16kHz，避免先產生 48kHz 的大陣列（長錄音會吃掉數百 MB）。
 async function decodeTo16k(blob) {
-  const AC = window.AudioContext || window.webkitAudioContext; const ac = new AC();
   const ab = await blob.arrayBuffer();
-  const buf = await new Promise((res, rej) => { const p = ac.decodeAudioData(ab, res, rej); if (p?.then) p.then(res, rej); });
-  try { ac.close().catch(() => {}); } catch {}
-  const off = new OfflineAudioContext(1, Math.ceil(buf.duration * 16000), 16000);
-  const src = off.createBufferSource(); src.buffer = buf; src.connect(off.destination); src.start();
-  const r = await off.startRendering();
-  return new Float32Array(r.getChannelData(0));
+  const decode = ctx => new Promise((res, rej) => { const p = ctx.decodeAudioData(ab, res, rej); if (p?.then) p.then(res, rej); });
+  let buf;
+  try { buf = await decode(new OfflineAudioContext(1, 16000, 16000)); }
+  catch {
+    const AC = window.AudioContext || window.webkitAudioContext; const ac = new AC();
+    try { buf = await decode(ac); } finally { try { ac.close().catch(() => {}); } catch {} }
+  }
+  let data = buf.getChannelData(0);
+  if (buf.numberOfChannels > 1) {
+    const r = buf.getChannelData(1), mix = new Float32Array(data.length);
+    for (let i = 0; i < data.length; i++) mix[i] = (data[i] + r[i]) / 2;
+    data = mix;
+  }
+  if (buf.sampleRate === 16000) return data;
+  // 解碼器不支援 16kHz 時，自己降頻（線性內插）
+  const ratio = buf.sampleRate / 16000, out = new Float32Array(Math.floor(data.length / ratio));
+  for (let i = 0; i < out.length; i++) { const x = i * ratio, k = Math.floor(x), f = x - k; out[i] = data[k] * (1 - f) + (data[k + 1] ?? data[k]) * f; }
+  return out;
+}
+function rmsOf(a, from, to, step = 1) { let s = 0, n = 0; for (let i = from; i < to; i += step) { s += a[i] * a[i]; n++; } return Math.sqrt(s / Math.max(1, n)); }
+// 在 [from, to) 範圍內找最安靜的 0.2 秒，從那裡切，避免把一個字切成兩半
+function quietestCut(a, from, to) {
+  const step = 3200; let best = to, bestE = Infinity;
+  for (let p = Math.max(0, from); p + step <= to; p += step / 2) { const e = rmsOf(a, p, p + step, 2); if (e < bestE) { bestE = e; best = p + step / 2; } }
+  return Math.floor(best);
 }
 
 // ---------- Claude 提示（重點：忠實、不腦補、可追溯） ----------
@@ -1252,6 +1326,15 @@ $("#backupIn").onchange = async e => {
   // App 在錄音途中被關閉：把殘留的草稿標記為「已救回」
   try {
     for (const m of await DB.all()) if (m.status === "recording") { m.status = "done"; m.recovered = true; await DB.put(m); }
+  } catch {}
+  // 上次處理到一半當掉：標記在那筆記錄上，並取消自動處理
+  try {
+    const b = JSON.parse(localStorage.getItem(BUSY_KEY) || "null");
+    if (b) {
+      clearBusy();
+      const m = await DB.get(b.id); if (m) { m.crash = { step: b.step, at: b.at }; await DB.put(m); }
+      if (location.hash.includes("?auto=1")) history.replaceState(null, "", location.hash.replace("?auto=1", ""));
+    }
   } catch {}
   route();
   if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js", { scope: "./" }).catch(() => {});
