@@ -3,11 +3,12 @@
 獨立的會議錄音轉寫 App（PWA），純靜態網頁，可直接用 GitHub Pages 發布。
 
 - 網址：`https://d9003204-max.github.io/meeting-recorder/`。用 iPhone Safari 開啟後，按「分享 → 加入主畫面」。
-- 版本：v1.2.1（發行日期 2026-12-02）。版本號寫在 `app.js` 的 `APP_VERSION` / `APP_RELEASED`，Service Worker 快取名稱寫在 `sw.js` 的 `CACHE`。
+- 版本：v1.3.0（發行日期 2026-12-02）。版本號寫在 `app.js` 的 `APP_VERSION` / `APP_RELEASED`，Service Worker 快取名稱寫在 `sw.js` 的 `CACHE`。
 
 ## 功能
 - 一鍵開錄：首頁按「開始錄音」就直接開始錄，不用再按第二次。
 - 自動偵測語言：每一段會自動判斷是中文（含台語）、英文、日文或韓文；偵測到外語時，會出現「翻譯成中文」按鈕。
+- 通順翻譯：先把被切斷的句子接回整句再翻譯，翻完自動整理標點、改成台灣用語、套用專有名詞；數字和原文不一致時會標示「數字請核對」。可用「尋找與取代」一次修正翻錯的人名或用詞，並記住以後自動套用。
 - 雙語會議記錄：外語會議的重點、決議、待辦與逐字稿，都會同時列出中文和原文（匯出、字幕也一樣）。
 - 錄音：單聲道、低位元率（16／24／32 kbps，約 7–14 MB／小時），可暫停、加標記、螢幕保持開啟；App 被關掉時，每 15 秒自動存的草稿可以救回。
 - 轉文字：可以邊錄邊出字（系統語音辨識），也可以錄完用裝置上的 Whisper 辨識（音訊不上傳）。會先略過靜音段，並過濾 Whisper 常見的幻覺字串。
@@ -25,4 +26,5 @@
 - `whisper-worker.js`：裝置上語音辨識（Web Worker）
 - `translate-worker.js`：免金鑰的手機上翻譯（Web Worker）
 - `local-summary.js`：免金鑰的擷取式重點摘要
+- `zh-polish.js`：譯文潤飾（標點、台灣用語、專有名詞、數字核對、斷句重組）
 - `sw.js`、`manifest.webmanifest`、`icons/`：PWA 設定

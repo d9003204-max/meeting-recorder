@@ -1,8 +1,9 @@
 // 會議錄音轉寫 — 單頁 PWA。資料全部存在本機 IndexedDB；只有「翻譯／摘要」時才把文字送到 Claude API。
-export const APP_VERSION = "1.2.1";
+export const APP_VERSION = "1.3.0";
 export const APP_RELEASED = "2026-12-02";
 
 import { extractiveSummary } from "./local-summary.js";
+import { polishZh, applyGlossary, numberMismatch, buildUnits, distribute } from "./zh-polish.js";
 
 const SDK_URL = "https://cdn.jsdelivr.net/npm/@anthropic-ai/sdk@1.9.0/+esm";
 const OPENCC_URL = "https://cdn.jsdelivr.net/npm/opencc-js@1.0.5/dist/umd/cn2t.js";
@@ -575,7 +576,8 @@ async function renderDetail(idWithQ) {
     return `<div class="card tx" id="tx">${items.map(it => {
       if (it.k === "m") return `<div class="tseg marker"><button class="tm" data-t="${it.t}">${fmtT(it.t)}</button><div class="txt">★ 標記重點</div></div>`;
       const useZh = tab !== "orig", zhv = it.zh ?? (it.lang === "zh" ? it.text : null);
-      const main = useZh ? (zhv == null ? `<span class="untr">（此段未翻譯）</span> ${esc(it.text)}` : esc(zhv)) : esc(it.text);
+      const main = useZh ? (zhv == null ? `<span class="untr">（此段未翻譯）</span> ${esc(it.text)}`
+        : it.zhCont && !zhv ? `<span class="muted small">（與上一段合成一句翻譯）</span>` : esc(zhv) + (it.warn ? ` <span class="noref">⚠ ${esc(it.warn)}</span>` : "")) : esc(it.text);
       const tag = it.lang && it.lang !== "zh" ? ` · ${esc(langName(it.lang))}` : "";
       return `<div class="tseg" id="seg-${it.id}" data-id="${it.id}"><button class="tm" data-t="${it.t}">${fmtT(it.t)}<small>#${it.id}${tag}</small></button>
         <div class="txt" data-field="${useZh ? "zh" : "text"}" ${editing ? 'contenteditable="true"' : ""}>${main}</div>
@@ -588,7 +590,7 @@ async function renderDetail(idWithQ) {
     const segsAll = m.segments || [];
     const hasZh = segsAll.some(s => s.zh || s.lang === "zh");
     const foreign = segsAll.some(s => s.lang && s.lang !== "zh");
-    const needTr = segsAll.some(s => s.lang && s.lang !== "zh" && !s.zh);
+    const needTr = segsAll.some(s => s.lang && s.lang !== "zh" && s.zh == null);
     const acts = !segsAll.length
       ? `<button class="btn primary" id="goAll">${I.spark}轉文字・整理重點</button>`
       : (foreign ? `<button class="btn ${needTr ? "primary" : ""}" id="goTr">${I.lang}${needTr ? "翻譯成中文" : "重新翻譯"}</button>` : "")
@@ -691,9 +693,32 @@ async function renderDetail(idWithQ) {
   function moreSheet() {
     sheet(`<h3>更多</h3><div class="menu">
       <button data-a="whisper">${I.wave}<div>重新轉文字並偵測語言<small>在手機上辨識，音訊不上傳；會取代目前的逐字稿</small></div></button>
+      <button data-a="replace">${I.edit}<div>尋找與取代（中文稿）<small>一次修正翻錯的人名、用詞，可記住以後自動套用</small></div></button>
       <button data-a="lang">${I.lang}<div>更改會議語言<small>目前：${esc(L.name)}（重新轉文字時套用）</small></div></button>
       <button data-a="del" style="color:var(--danger)">${I.trash}<div>刪除這筆記錄</div></button>
     </div>`, async (a, close) => {
+      if (a === "replace") {
+        close();
+        sheet(`<h3>尋找與取代</h3><div class="small muted">例如把翻錯的「艾米」全部改成「Amy」。</div>
+          <label class="f" for="frA">尋找</label><input class="input" id="frA" placeholder="艾米">
+          <label class="f" for="frB">取代為</label><input class="input" id="frB" placeholder="Amy">
+          <div class="switch" style="margin-top:8px"><div>記住這個用詞，以後的翻譯自動套用</div><input type="checkbox" id="frKeep" checked></div>
+          <div class="small muted" id="frN"></div>
+          <div class="row" style="margin-top:12px;justify-content:flex-end"><button class="btn" data-a="x">取消</button><button class="btn primary" data-a="ok">全部取代</button></div>`, async (b, c2) => {
+          if (b === "x") return c2();
+          if (b !== "ok") return;
+          const A = $("#frA").value.trim(), B = $("#frB").value.trim(); if (!A) return;
+          let n = 0;
+          const fix = t => { if (typeof t !== "string" || !t.includes(A)) return t; n += t.split(A).length - 1; return t.split(A).join(B); };
+          for (const sg of m.segments || []) { sg.zh = fix(sg.zh); if (sg.lang === "zh") sg.text = fix(sg.text); }
+          const sm = m.summary;
+          if (sm) { sm.overview = fix(sm.overview); for (const k of [...(sm.keyPoints || []), ...(sm.decisions || []), ...(sm.openQuestions || [])]) k.text = fix(k.text);
+            for (const t of sm.actionItems || []) { t.task = fix(t.task); t.owner = fix(t.owner); } sm.keywords = (sm.keywords || []).map(fix); }
+          if ($("#frKeep").checked) { const line = `${A}=${B}`; if (!(m.glossary || "").split("\n").includes(line)) m.glossary = [m.glossary, line].filter(Boolean).join("\n"); if (!S.glossary.split("\n").includes(line)) { S.glossary = [S.glossary, line].filter(Boolean).join("\n"); saveSettings(); } }
+          await save(); c2(); toast(`已取代 ${n} 處`); draw();
+        });
+        return;
+      }
       if (a === "whisper") { close(); const r = await processMeeting(m, { asr: true, summary: true }); if (r) { m = r; tab = defaultTab(); draw(); } }
       if (a === "lang") {
         close();
@@ -857,7 +882,7 @@ async function processMeeting(m, { auto = false, asr = false, translate = false,
       await DB.put(work);
     }
     prog(1, "完成"); close();
-    const stillForeign = work.segments.some(s => s.lang !== "zh" && !s.zh);
+    const stillForeign = work.segments.some(s => s.lang !== "zh" && s.zh == null);
     toast(useClaude && usage.input ? `完成！用量：輸入 ${usage.input.toLocaleString()}、輸出 ${usage.output.toLocaleString()} tokens`
       : stillForeign ? "完成！偵測到外語，可按「翻譯成中文」。" : "完成！", 4000);
     return work;
@@ -882,7 +907,7 @@ async function claudeTranslate(work, call, prog) {
     prog(bi / batches.length, `翻譯／校對中… 第 ${bi + 1} / ${batches.length} 批`);
     let todo = batches[bi];
     for (let attempt = 0; attempt < 2 && todo.length; attempt++) {
-      const out = await call(translateRequest(work, todo, batches[bi - 1]?.slice(-3)));
+      const out = await call(translateRequest(work, todo, batches[bi - 1]?.slice(-3), batches[bi + 1]?.slice(0, 3)));
       const got = new Map((out.items || []).map(x => [x.id, (x.zh || "").trim()]));
       for (const s of todo) if (got.get(s.id)) s.zh = got.get(s.id);
       todo = todo.filter(s => !s.zh);
@@ -944,18 +969,22 @@ function runMT(model, pieces, src, prog, setWorker) {
     w.postMessage({ type: "translate", texts: pieces, model, src, tgt: src ? "zho_Hans" : undefined });
   });
 }
-// 依每段偵測到的語言分組翻譯：中文段落不動，英文用小模型，其他語言用多語模型
+// 依每段偵測到的語言分組翻譯：中文段落只整理標點用語；外語先把被切斷的句子接回整句再翻，翻完潤飾成通順的台灣中文
 async function localTranslate(work, prog, setWorker, isCancelled) {
+  const gloss = [work.glossary, S.glossary].filter(Boolean).join("\n");
+  const finish = (zh, src, end = true) => applyGlossary(polishZh(zh, src, { end }), gloss);
   const groups = new Map(), engines = new Set();
-  for (const s of work.segments) {
-    if (s.lang === "zh") { s.zh = s.text; continue; }
-    if (!groups.has(s.lang)) groups.set(s.lang, []);
-    groups.get(s.lang).push(s);
+  for (const u of buildUnits(work.segments)) {
+    const lang = u[0].lang;
+    if (lang === "zh") { for (const s of u) { s.zh = finish(s.text, s.text, false); delete s.zhCont; delete s.warn; } continue; }
+    if (!groups.has(lang)) groups.set(lang, []);
+    groups.get(lang).push(u);
   }
-  for (const [lang, segs] of groups) {
+  for (const [lang, units] of groups) {
     const p2 = (x, t) => prog(x, groups.size > 1 ? `〔${langName(lang)}〕${t}` : t);
     const pieces = [], owner = [];
-    segs.forEach((s, i) => { for (const piece of splitForMT(s.text)) { pieces.push(piece); owner.push(i); } });
+    const srcOf = u => u.map(s => s.text.trim()).join(/^(ja|th)$/.test(lang) ? "" : " ");
+    units.forEach((u, i) => { for (const piece of splitForMT(srcOf(u))) { pieces.push(piece); owner.push(i); } });
     let out = null, engine = "browser";
     try { out = await builtinTranslate(pieces, lang, p2, isCancelled); } catch (e) { if (e.message === "cancelled") throw e; out = null; }
     if (!out && lang !== "en" && (IS_IOS || !NLLB[lang])) {
@@ -984,13 +1013,19 @@ async function localTranslate(work, prog, setWorker, isCancelled) {
     }
     if (isCancelled()) throw new Error("cancelled");
     engines.add(engine);
-    const per = segs.map(() => []);
+    const per = units.map(() => []);
     out.forEach((t, k) => per[owner[k]].push(t || ""));
-    for (let i = 0; i < segs.length; i++) {
-      const s = segs[i];
-      const zh = per[i].join("").replace(/(.{2,24}?)\1{3,}/gu, "$1").trim();
+    for (let i = 0; i < units.length; i++) {
+      const u = units[i], src = srcOf(u);
+      let zh = (await toTW(per[i].join("").replace(/(.{2,24}?)\1{3,}/gu, "$1").trim()));
       // 防呆：譯文異常（空白或長度暴增，常是模型重複輸出）就標為未翻譯，不硬塞
-      if (zh && zh.length <= s.text.length * 2 + 20) s.zh = await toTW(zh); else delete s.zh;
+      if (!zh || zh.length > src.length * 2 + 20) { for (const s of u) { delete s.zh; delete s.zhCont; } continue; }
+      zh = finish(zh, src);
+      const parts = distribute(zh, u);
+      u.forEach((s, j) => {
+        s.zh = parts[j]; if (!s.zh) s.zhCont = true; else delete s.zhCont;
+        if (numberMismatch(j === 0 ? src : "", zh) && j === 0) s.warn = "數字請核對"; else delete s.warn;
+      });
     }
   }
   return [...engines].join(", ") || "opencc";
@@ -1031,11 +1066,13 @@ function glossaryText(m) {
   const g = [m.glossary, S.glossary].filter(Boolean).join("\n").trim();
   return g ? `\n\n<glossary>\n專有名詞與人名的正確寫法（辨識結果若是同音錯字，請依此更正）：\n${g}\n</glossary>` : "";
 }
-function translateRequest(m, segs, context) {
+function translateRequest(m, segs, context, after) {
   const system = `你是專業的會議口譯、筆譯與逐字稿校對員。輸入是語音辨識產生的會議逐字稿段落，每段標有偵測到的語言（lang：zh 中文、en 英文、ja 日文、ko 韓文…）。會議可能混用中文、台語（以中文字記錄）、英文、日文、韓文。請把每一段整理成自然、通順的台灣繁體中文：
 - 外語段落：依上下文忠實翻譯成台灣繁體中文，譯出說話者真正的意思，像台灣人自然說的話，避免生硬直譯。
 - 中文段落：只做校對——加標點、轉繁體與台灣用語、刪除無意義的口頭贅詞、修正有上下文或詞彙表佐證的明顯同音錯字。
 - 段落語言標錯時，依實際內容處理。
+- 語音辨識常把一句話切成好幾段：翻譯時要看前後文，讓相鄰段落的譯文接起來是一句通順的話（每段仍各自輸出，依原本的斷點分開；某段只是半句時，譯文也可以是半句）。
+- 語氣要符合會議場合：口語但不隨便，用「我們」「大家」等自然說法，避免翻譯腔（例如不要寫「這是非常重要的對於我們」）。
 
 規則（務必遵守）：
 1. 逐段處理：輸出的 id 必須與輸入一一對應，不可合併、拆分、遺漏或新增段落。
@@ -1045,7 +1082,8 @@ function translateRequest(m, segs, context) {
 5. 口頭贅詞（um、uh、嗯、呃）可省略，但不得改變語意或語氣強弱。
 6. 因辨識錯誤而無法理解的片段，處理能確定的部分，其餘以「〔聽不清〕」標示，絕對不要猜。`;
   const ctx = context?.length ? `<previous_segments_for_context_only>\n${context.map(s => `#${s.id}: ${s.text}`).join("\n")}\n</previous_segments_for_context_only>\n\n` : "";
-  const user = `${ctx}<segments>\n${JSON.stringify(segs.map(s => ({ id: s.id, lang: s.lang || "zh", text: s.text })))}\n</segments>${glossaryText(m)}\n\n請依規則處理 <segments> 內的每一段（前文僅供理解語境，不要輸出）。`;
+  const nxt = after?.length ? `\n\n<next_segments_for_context_only>\n${after.map(s => `#${s.id}: ${s.text}`).join("\n")}\n</next_segments_for_context_only>` : "";
+  const user = `${ctx}<segments>\n${JSON.stringify(segs.map(s => ({ id: s.id, lang: s.lang || "zh", text: s.text })))}\n</segments>${nxt}${glossaryText(m)}\n\n請依規則處理 <segments> 內的每一段（前後文僅供理解語境，不要輸出）。`;
   const schema = { type: "object", additionalProperties: false, required: ["items"],
     properties: { items: { type: "array", items: { type: "object", additionalProperties: false, required: ["id", "zh"], properties: { id: { type: "integer" }, zh: { type: "string" } } } } } };
   return { system, user, schema, effort: "medium" };
@@ -1162,8 +1200,8 @@ function buildText(m, fmt) {
     for (const it of items) {
       if (!it.s) { out.push(`[${fmtT(it.t)}] ★ 標記重點`); continue; }
       const s = it.s, foreign = s.lang && s.lang !== "zh";
-      out.push(`[${fmtT(s.t)}] ${s.zh || s.text}`);
-      if (foreign && s.zh) out.push(`${md ? "> " : "         "}${langName(s.lang)}：${s.text}`);
+      if (s.zh || !s.zhCont) out.push(`[${fmtT(s.t)}] ${s.zh || s.text}`);
+      if (foreign && s.zh != null) out.push(`${md ? "> " : "         "}${langName(s.lang)}：${s.text}`);
     }
     out.push("");
   }
@@ -1174,7 +1212,7 @@ function buildSRT(m) {
   const p = s => { const ms = Math.round(s * 1000), h = Math.floor(ms / 3600000), mi = Math.floor(ms % 3600000 / 60000), se = Math.floor(ms % 60000 / 1000); return `${String(h).padStart(2, "0")}:${String(mi).padStart(2, "0")}:${String(se).padStart(2, "0")},${String(ms % 1000).padStart(3, "0")}`; };
   return m.segments.map((s, i) => {
     const nx = m.segments[i + 1]; const end = s.end && s.end > s.t ? s.end : (nx ? nx.t : s.t + 4);
-    const lines = s.lang && s.lang !== "zh" && s.zh ? `${s.zh}\n${s.text}` : (s.zh || s.text);   // 外語：中文在上、原文在下
+    const lines = s.lang && s.lang !== "zh" && s.zh != null ? `${s.zh || "…"}\n${s.text}` : (s.zh || s.text);   // 外語：中文在上、原文在下
     return `${i + 1}\n${p(s.t)} --> ${p(Math.max(s.t + 0.5, end))}\n${lines}\n`;
   }).join("\n");
 }
