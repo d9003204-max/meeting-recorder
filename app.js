@@ -1,6 +1,6 @@
 // 會議錄音轉寫 — 單頁 PWA。資料全部存在本機 IndexedDB；只有「翻譯／摘要」時才把文字送到 Claude API。
-export const APP_VERSION = "1.3.0";
-export const APP_RELEASED = "2026-12-02";
+export const APP_VERSION = "1.4.0";
+export const APP_RELEASED = "2026-12-03";
 
 import { extractiveSummary } from "./local-summary.js";
 import { polishZh, applyGlossary, numberMismatch, buildUnits, distribute } from "./zh-polish.js";
@@ -11,11 +11,11 @@ const OPENCC_URL = "https://cdn.jsdelivr.net/npm/opencc-js@1.0.5/dist/umd/cn2t.j
 // ---------- 語言 ----------
 // mode: polish = 已是中文，只做校對與標點；translate = 翻譯成繁體中文
 const LANGS = [
-  { code: "auto", name: "自動偵測（中文／台語／英文／日文／韓文…）", whisper: null, mode: "translate" },
-  { code: "zh-TW", name: "中文（台灣華語）", whisper: "chinese", mode: "polish" },
+  { code: "zh-TW", name: "中文／台語（可夾雜英文）", whisper: "chinese", mode: "polish" },
+  { code: "auto", name: "自動偵測（多國語言會議，每 30 秒判斷一次）", whisper: null, mode: "translate" },
   { code: "cmn-Hans-CN", name: "中文（簡體／中國）", whisper: "chinese", mode: "polish" },
   { code: "yue-Hant-HK", name: "粵語（廣東話）", whisper: "chinese", mode: "translate" },
-  { code: "nan-TW", name: "台語（以華語辨識）", whisper: "chinese", mode: "polish", sr: "zh-TW" },
+  { code: "nan-TW", name: "台語為主（以中文字記錄）", whisper: "chinese", mode: "polish", sr: "zh-TW" },
   { code: "en-US", name: "English 英語", whisper: "english", mode: "translate" },
   { code: "ja-JP", name: "日本語 日語", whisper: "japanese", mode: "translate" },
   { code: "ko-KR", name: "한국어 韓語", whisper: "korean", mode: "translate" },
@@ -73,6 +73,8 @@ const MODELS = [
   { id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5（較快、較省）" },
   { id: "claude-haiku-5-5", name: "Claude Haiku 5.5（最快、最省）" },
 ];
+// 自動偵測時讓模型在這些語言中判斷（Whisper 的語言代碼）
+const DETECT_CODES = ["zh", "en", "ja", "ko", "vi", "th", "id", "ms", "tl", "fr", "de", "es", "it", "pt", "ru", "ar", "hi"];
 const WHISPER_MODELS = [
   { id: "onnx-community/whisper-tiny", name: "省記憶體（約 40MB，準確度較低）" },
   { id: "onnx-community/whisper-base", name: "標準（約 80MB，建議）" },
@@ -85,14 +87,17 @@ const BITRATES = [
 ];
 
 // ---------- 設定 ----------
-const DEFAULTS = { engine: "auto", autoTranslate: false, apiKey: "", model: "claude-opus-5-5", lang: "auto", bitrate: 24000, liveSR: true, autoProcess: true,
+const ZH_DEVICE = /^zh/i.test(navigator.language || "") || (navigator.languages || []).some(l => /^zh/i.test(l));
+const DEFAULTS = { engine: "auto", autoTranslate: false, apiKey: "", model: "claude-opus-5-5", lang: ZH_DEVICE ? "zh-TW" : "auto", bitrate: 24000, liveSR: true, autoProcess: true,
   whisperModel: "onnx-community/whisper-base", glossary: "", theme: "auto", sort: "date-desc", recentLocs: [] };
 function loadSettings() { try { return { ...DEFAULTS, ...JSON.parse(localStorage.getItem("mr.settings") || "{}") }; } catch { return { ...DEFAULTS }; } }
 let S = loadSettings();
 function saveSettings() { try { localStorage.setItem("mr.settings", JSON.stringify(S)); } catch {} applyTheme(); }
 function applyTheme() { if (S.theme === "auto") document.documentElement.removeAttribute("data-theme"); else document.documentElement.dataset.theme = S.theme; }
 applyTheme();
-if (!S.v12) { S.lang = "auto"; S.v12 = true; saveSettings(); }   // v1.2：預設改為自動偵測語言
+if (!S.v12) { S.v12 = true; saveSettings(); }
+// v1.4：舊版「自動偵測」會把中文、台語誤辨識成英文；中文手機改回預設「中文／台語」（多國語言會議仍可選自動偵測）
+if (!S.v14) { if (S.lang === "auto" && ZH_DEVICE) S.lang = "zh-TW"; S.v14 = true; saveSettings(); }
 
 // ---------- IndexedDB ----------
 let dbp;
@@ -187,12 +192,15 @@ function cleanSegments(segs) {
 
 // ---------- 繁簡轉換 (OpenCC，台灣用語) ----------
 let cc;
+let ccFail = 0;
 async function toTW(text) {
-  if (!cc) {
-    if (!window.OpenCC) await new Promise((res, rej) => { const sc = document.createElement("script"); sc.src = OPENCC_URL; sc.onload = res; sc.onerror = rej; document.head.appendChild(sc); });
-    cc = window.OpenCC.Converter({ from: "cn", to: "twp" });
+  if (!cc && Date.now() - ccFail > 30000) {
+    try {
+      if (!window.OpenCC) await new Promise((res, rej) => { const sc = document.createElement("script"); sc.src = OPENCC_URL; sc.onload = res; sc.onerror = () => { sc.remove(); rej(new Error("opencc")); }; document.head.appendChild(sc); });
+      cc = window.OpenCC.Converter({ from: "cn", to: "twp" });
+    } catch { ccFail = Date.now(); }   // 載不到轉換程式（例如離線）：保留原文，不中斷整個流程
   }
-  return cc(text);
+  return cc ? cc(text) : text;
 }
 
 // ---------- 路由 ----------
@@ -205,6 +213,24 @@ $("#settingsBtn").onclick = () => go("#/settings");
 // 一按就開始錄：在使用者點擊的當下就啟動麥克風（iPhone 規定要在點擊時啟動），進入錄音頁後直接開錄
 const MIC = { audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } };
 let pendingRec = null;
+
+// 螢幕變暗：畫面全黑（OLED 幾乎不耗電），但 App 仍在前景，錄音與轉文字持續進行。
+// 文字每 20 秒換位置避免烙印；點兩下回到原畫面。
+function dimScreen(textFn) {
+  if ($(".dim")) return () => {};
+  const el = document.createElement("div"); el.className = "dim"; el.setAttribute("role", "button"); el.setAttribute("aria-label", "點兩下回到畫面");
+  el.innerHTML = `<div class="dt"></div>`; document.body.appendChild(el);
+  const dt = el.firstChild;
+  const move = () => { dt.style.top = (10 + Math.random() * 70) + "%"; dt.style.left = (8 + Math.random() * 40) + "%"; };
+  const tick = () => { dt.innerHTML = `<i></i>${textFn()}<small>點兩下回到畫面</small>`; };
+  move(); tick();
+  const t1 = setInterval(tick, 1000), t2 = setInterval(move, 20000);
+  let lastTap = 0;
+  const close = () => { clearInterval(t1); clearInterval(t2); el.remove(); };
+  el.addEventListener("click", () => { const now = Date.now(); if (now - lastTap < 450) close(); lastTap = now; });
+  el.addEventListener("dblclick", close);
+  return close;
+}
 $("#newRecBtn").onclick = () => {
   if (window.MediaRecorder && navigator.mediaDevices?.getUserMedia) {
     const streamP = navigator.mediaDevices.getUserMedia(MIC); streamP.catch(() => {});
@@ -325,7 +351,10 @@ async function renderRecord() {
       <div class="recstate"><span class="dot" id="dot"></span><span id="stateTxt">準備就緒</span></div>
       <canvas class="wave" id="wave"></canvas>
       <div class="ctrls" id="ctrls"></div>
-      <div class="small muted" style="text-align:center;margin-top:8px">錄音時請保持這個畫面開啟，不要鎖定螢幕或切換到其他 App。</div>
+      <div class="row" id="dimRow" style="justify-content:center;margin-top:10px" hidden><button class="btn" id="bDim">🌙 螢幕變暗（省電，持續錄音）</button></div>
+      <div class="small muted" style="text-align:center;margin-top:8px" id="bgHint">${IS_IOS
+        ? "要關螢幕時請按「螢幕變暗」：畫面全黑但持續錄音。iPhone 的網頁 App 在按電源鍵鎖定或切到其他 App 後會被系統暫停錄音。"
+        : "可以關螢幕或切到其他 App，錄音會在背景持續（少數省電設定較嚴的手機例外）；也可以按「螢幕變暗」。"}</div>
     </div>
     <div class="card live" id="live" hidden></div>`;
   $("#rLang").value = S.lang;
@@ -334,7 +363,7 @@ async function renderRecord() {
     const auto = $("#rLang").value === "auto";
     $("#rLive").disabled = !SRClass || auto || st.phase !== "idle";
     $("#liveHint").textContent = !SRClass ? "此瀏覽器不支援即時辨識，錄完後會在手機上轉文字。"
-      : auto ? "自動偵測語言時，錄完才轉文字（可辨識中文、台語、英文、日文、韓文等，會自動判斷每段的語言）。"
+      : auto ? "自動偵測語言時，錄完才轉文字（每 30 秒判斷一次語言）。中文、台語會議請選「中文／台語」比較準確。"
       : "使用系統語音辨識即時出字；若錄音異常可關閉，錄完再用手機上辨識。";
   };
   $("#rLang").onchange = syncLive;
@@ -350,6 +379,8 @@ async function renderRecord() {
       <div><button class="bigbtn sec" id="bPause" aria-label="${st.phase === "paused" ? "繼續" : "暫停"}">${st.phase === "paused" ? I.play : I.pause}</button><div class="ctrl-l">${st.phase === "paused" ? "繼續" : "暫停"}</div></div>
       <div><button class="bigbtn stop" id="bStop" aria-label="停止並儲存">${I.stop}</button><div class="ctrl-l">停止並儲存</div></div>
       <div><button class="bigbtn sec" id="bMark" aria-label="標記重點" style="color:var(--accent)">${I.star}</button><div class="ctrl-l">標記重點</div></div>`;
+    $("#dimRow").hidden = st.phase === "idle";
+    $("#bDim").onclick = () => { st.undim = dimScreen(() => `${fmtT(elapsed())} ${st.phase === "paused" ? "已暫停" : "錄音中"}`); };
     $("#bStart") && ($("#bStart").onclick = start);
     $("#bPause") && ($("#bPause").onclick = togglePause);
     $("#bStop") && ($("#bStop").onclick = stop);
@@ -359,8 +390,7 @@ async function renderRecord() {
     const el = $("#live"); if (!el) return;
     const items = [...st.segs.map(s => ({ ...s, k: "s" })), ...st.markers.map(m => ({ t: m.t, k: "m" }))].sort((a, b) => a.t - b.t);
     el.hidden = !(items.length || st.interim);
-    el.innerHTML = items.map(i => i.k === "m" ? `<p class="seg" style="color:var(--accent)"><span class="ts">${fmtT(i.t)}</span>★ 標記重點</p>`
-      : `<p class="seg"><span class="ts">${fmtT(i.t)}</span>${esc(i.text)}</p>`).join("") + (st.interim ? `<p class="seg interim">${esc(st.interim)}</p>` : "");
+    el.innerHTML = `<p class="flow">${items.map(i => i.k === "m" ? ` <span class="mk">★</span> ` : esc(i.text) + (/[\p{L}\p{N}]$/u.test(i.text) ? (/[A-Za-z]$/.test(i.text) ? ". " : "，") : " ")).join("")}${st.interim ? `<span class="interim">${esc(st.interim)}</span>` : ""}</p>`;
     el.scrollTop = el.scrollHeight;
   };
   const setState = (txt, live) => { $("#stateTxt").textContent = txt; $("#dot").classList.toggle("live", !!live); };
@@ -448,7 +478,7 @@ async function renderRecord() {
     st.mime = pickMime();
     st.rec = new MediaRecorder(st.stream, { ...(st.mime ? { mimeType: st.mime } : {}), audioBitsPerSecond: S.bitrate });
     st.mime = st.rec.mimeType || st.mime;
-    st.rec.ondataavailable = e => { if (e.data?.size) st.chunks.push(e.data); };
+    st.rec.ondataavailable = e => { if (e.data?.size) { st.chunks.push(e.data); st.lastData = Date.now(); } };
     st.rec.start(1000);
     st.createdAt = new Date().toISOString(); st.startAt = performance.now(); st.phase = "rec";
     S.lang = $("#rLang").value; if (!$("#rLive").disabled) S.liveSR = $("#rLive").checked; saveSettings();
@@ -478,6 +508,7 @@ async function renderRecord() {
     go(`#/m/${m.id}?auto=1`);
   }
   function teardown() {
+    try { st.undim?.(); } catch {}
     clearInterval(st.saveTimer); cancelAnimationFrame(st.raf);
     try { st.stream?.getTracks().forEach(t => t.stop()); } catch {}
     try { if (st.ac && st.ac.state !== "closed") st.ac.close().catch(() => {}); } catch {}
@@ -485,10 +516,15 @@ async function renderRecord() {
   }
   const onVis = async () => {
     if (st.phase !== "rec") return;
-    if (document.visibilityState === "hidden") { st.hiddenAt = Date.now(); return; }
-    if (st.hiddenAt && Date.now() - st.hiddenAt > 3000) toast("剛才 App 在背景，iPhone 可能暫停了錄音。錄音時請保持畫面開啟。", 5000);
-    st.hiddenAt = 0;
+    if (document.visibilityState === "hidden") { st.hiddenAt = Date.now(); persistDraft().catch(() => {}); return; }
+    const away = st.hiddenAt ? (Date.now() - st.hiddenAt) / 1000 : 0; st.hiddenAt = 0;
     try { st.wake = await navigator.wakeLock?.request("screen"); } catch {}
+    // 系統把錄音停掉了（例如 iPhone 鎖定）：先把已錄到的存起來
+    if (st.rec?.state === "inactive") { toast("系統在背景停止了錄音，已自動儲存錄到的部分", 5000); stop(); return; }
+    // 錄音器還在但在背景時沒有收到聲音資料：提醒中間有一段沒錄到
+    const gap = st.lastData ? (Date.now() - st.lastData) / 1000 : 0;
+    if (away > 5 && gap > 4) toast(`剛才在背景約 ${Math.round(away)} 秒，系統暫停了錄音（這段沒錄到）。下次請用「螢幕變暗」。`, 6000);
+    else if (away > 5) toast(`背景錄音正常，已錄 ${fmtT(elapsed())}`, 2500);
   };
   document.addEventListener("visibilitychange", onVis);
   const beforeUnload = e => { if (st.phase === "rec" || st.phase === "paused") { e.preventDefault(); e.returnValue = ""; } };
@@ -569,9 +605,27 @@ async function renderDetail(idWithQ) {
     </section>`;
   }
 
+  // 段落檢視（預設）：把一小段一小段的辨識結果接成通順的段落，只在段落開頭標時間；點文字可跳到那裡播放
+  function paragraphHTML() {
+    const paras = paragraphs(m);
+    const zhOf = s => s.zh ?? (s.lang === "zh" ? s.text : null);
+    return `<div class="card tx para" id="tx">${paras.map(p => {
+      if (p.marker) return `<div class="pmark"><button class="tm" data-t="${p.t}">${fmtT(p.t)}</button>★ 標記重點</div>`;
+      const foreign = p.lang !== "zh";
+      const span = (s, f, v) => `<span class="s" id="${f === "text" && tab === "both" && foreign ? "o" : ""}seg-${s.id}" data-id="${s.id}" data-t="${s.t}" data-field="${f}" ${editing ? 'contenteditable="true"' : ""}>${esc(v)}</span>`;
+      const sep = /^(ja|th)$/.test(p.lang) ? "" : (foreign ? " " : "");
+      let main;
+      if (tab === "orig") main = p.segs.map(s => span(s, "text", s.text)).join(sep);
+      else main = p.segs.map((s, i) => { const z = zhOf(s); return z == null ? `<span class="untr">（未翻譯）</span>${span(s, "text", s.text)} ` : (s.zhCont && !z ? "" : span(s, "zh", z) + (editing ? "" : zhJoint(s, p.segs[i + 1], z.trim())) + (s.warn ? `<span class="noref">⚠ ${esc(s.warn)}</span>` : "")); }).join("") + (!editing && p.lang === "zh" ? endMark(p) : "");
+      const orig = tab === "both" && foreign && p.segs.some(s => zhOf(s) != null) ? `<p class="porig">${p.segs.map(s => span(s, "text", s.text)).join(sep)}</p>` : "";
+      return `<div class="pblk"><div class="phead"><button class="tm" data-t="${p.t}">${fmtT(p.t)}</button>${foreign ? `<span class="ptag">${esc(langName(p.lang))}</span>` : ""}</div><p class="ptxt">${main}</p>${orig}</div>`;
+    }).join("")}</div>`;
+  }
+
   function transcriptHTML() {
     const segs = m.segments || [];
     if (!segs.length) return `<div class="card empty" style="margin-top:12px">尚未轉成文字。按上方「轉文字・整理重點」開始。</div>`;
+    if (S.txView !== "seg") return paragraphHTML();
     const items = [...segs.map(s => ({ ...s, k: "s" })), ...(m.markers || []).map((mk, i) => ({ t: mk.t, k: "m", i }))].sort((a, b) => a.t - b.t);
     return `<div class="card tx" id="tx">${items.map(it => {
       if (it.k === "m") return `<div class="tseg marker"><button class="tm" data-t="${it.t}">${fmtT(it.t)}</button><div class="txt">★ 標記重點</div></div>`;
@@ -611,11 +665,11 @@ async function renderDetail(idWithQ) {
           <button class="btn" id="moreBtn">⋯ 更多</button>
         </div>
         ${needTr ? `<div class="notice info">偵測到${[...new Set(segsAll.filter(s => s.lang !== "zh").map(s => langName(s.lang)))].join("、")}內容，按「翻譯成中文」會把外語段落翻成中文，重點與會議記錄也會同時列出原文和中文。</div>` : ""}
-        ${m.crash ? `<div class="notice" id="crashBox"><b>上次${m.crash.step === "tr" ? "翻譯" : "轉文字"}時 App 當掉了</b>，通常是手機記憶體不足。已停止自動處理，避免一直當掉。<br>
-          建議：用 Safari 或主畫面圖示開啟（不要在 LINE 等 App 裡的瀏覽器）、先關掉其他 App 再試。
+        ${m.crash ? `<div class="notice" id="crashBox"><b>上次${m.crash.step === "tr" ? "翻譯" : "轉文字"}沒有完成</b>，可能是手機鎖定太久、切到其他 App，或記憶體不足。已停止自動處理。<br>
+          ${m.asrCk?.pos ? `已辨識的部分有保存下來，可以從中斷處繼續。` : `建議：用主畫面圖示開啟、先關掉其他 App 再試。`}
           <div class="row" style="margin-top:8px">${m.crash.step === "tr"
-            ? `<button class="btn sm" data-crash="sum">不翻譯，只整理重點</button>`
-            : `<button class="btn sm" data-crash="tiny">改用省記憶體模式重試</button>`}<button class="btn sm" data-crash="x">關閉提示</button></div></div>` : ""}
+            ? `<button class="btn sm primary" data-crash="tr">再試一次</button><button class="btn sm" data-crash="sum">不翻譯，只整理重點</button>`
+            : `${m.asrCk?.pos ? `<button class="btn sm primary" data-crash="resume">從中斷處繼續</button>` : `<button class="btn sm primary" data-crash="resume">再試一次</button>`}<button class="btn sm" data-crash="tiny">改用省記憶體模式</button>`}<button class="btn sm" data-crash="x">關閉提示</button></div></div>` : ""}
         ${m.recovered ? `<div class="notice">這段錄音在上次 App 關閉時被自動救回，結尾可能少幾秒。</div>` : ""}
       </section>
       ${summaryHTML()}
@@ -623,7 +677,8 @@ async function renderDetail(idWithQ) {
         <button data-tab="zh" class="${tab === "zh" ? "on" : ""}" ${hasZh ? "" : "disabled"}>中文稿</button>
         <button data-tab="orig" class="${tab === "orig" ? "on" : ""}">原文</button>
         <button data-tab="both" class="${tab === "both" ? "on" : ""}" ${hasZh ? "" : "disabled"}>對照</button>
-        <button data-edit class="${editing ? "on" : ""}">${editing ? "完成" : "編輯"}</button></div>` : ""}
+        <button data-edit class="${editing ? "on" : ""}">${editing ? "完成" : "編輯"}</button>
+        <button data-view title="切換段落／逐段時間">${S.txView === "seg" ? "段落" : "逐段"}</button></div>` : ""}
       ${transcriptHTML()}
       <section class="card notes noprint">
         <label class="f" style="margin-top:0" for="dAtt">與會者</label><input class="input" id="dAtt" value="${esc(m.attendees || "")}" placeholder="王經理、Amy…">
@@ -655,6 +710,8 @@ async function renderDetail(idWithQ) {
       const a = b.dataset.crash; delete m.crash; await save();
       if (a === "tiny") { S.whisperModel = "onnx-community/whisper-tiny"; saveSettings(); toast("已改用省記憶體辨識模型"); run({ asr: true, summary: true }); }
       else if (a === "sum") run({ summary: true });
+      else if (a === "tr") run({ translate: true, summary: true });
+      else if (a === "resume") run({ asr: true, summary: true });
       else draw();
     });
     $("#goTr") && ($("#goTr").onclick = () => run({ translate: true, summary: true }));
@@ -663,7 +720,9 @@ async function renderDetail(idWithQ) {
     $("#moreBtn").onclick = () => moreSheet();
     $("#tabs")?.addEventListener("click", e => {
       const b = e.target.closest("button"); if (!b || b.disabled) return;
-      if (b.hasAttribute("data-edit")) { editing = !editing; if (!editing) toast("已儲存修改"); } else tab = b.dataset.tab;
+      if (b.hasAttribute("data-edit")) { editing = !editing; if (!editing) toast("已儲存修改"); }
+      else if (b.hasAttribute("data-view")) { S.txView = S.txView === "seg" ? "para" : "seg"; saveSettings(); }
+      else tab = b.dataset.tab;
       const y = window.scrollY; draw(); window.scrollTo(0, y);
     });
     view.querySelectorAll("[data-seek]").forEach(b => b.onclick = () => {
@@ -673,8 +732,9 @@ async function renderDetail(idWithQ) {
     });
     view.querySelectorAll(".tm[data-t]").forEach(b => b.onclick = () => seek(+b.dataset.t));
     view.querySelectorAll("[data-todo]").forEach(c => c.onchange = async () => { m.summary.actionItems[+c.dataset.todo].done = c.checked; c.closest("li").classList.toggle("done", c.checked); await save(); });
-    if (editing) view.querySelectorAll(".txt[contenteditable]").forEach(el => el.onblur = async () => {
-      const s = segById.get(+el.closest(".tseg").dataset.id); if (!s) return;
+    if (!editing) view.querySelectorAll(".ptxt .s, .porig .s").forEach(el => el.onclick = () => seek(+el.dataset.t));
+    if (editing) view.querySelectorAll(".txt[contenteditable], .s[contenteditable]").forEach(el => el.onblur = async () => {
+      const s = segById.get(+(el.dataset.id || el.closest(".tseg").dataset.id)); if (!s) return;
       const v = el.textContent.trim(); const f = el.dataset.field;
       if (v !== (s[f] || "")) { s[f] = v; s.edited = true; await save(); }
     });
@@ -763,12 +823,15 @@ async function processMeeting(m, { auto = false, asr = false, translate = false,
   const doAsr = asr || !m.segments?.length;
 
   let cancelled = false, worker = null, aborter = null;
-  const close = sheet(`<h3>處理中</h3><div class="small muted">請保持畫面開啟。處理完成會自動顯示結果。</div>
+  let undim = null;
+  const close0 = sheet(`<h3>處理中</h3><div class="small muted">${IS_IOS ? "請不要鎖定螢幕或切到其他 App（iPhone 會暫停處理）；要省電可按「螢幕變暗」。萬一中斷，已完成的部分會保留，下次從中斷處繼續。" : "可以按「螢幕變暗」省電。萬一中斷，已完成的部分會保留，下次從中斷處繼續。"}</div>
     <ul class="steps" id="steps"></ul>
     <div class="prog"><i id="pbar"></i></div><div class="small muted" id="ptxt">準備中…</div>
-    <div class="row" style="justify-content:flex-end;margin-top:12px"><button class="btn" data-a="cancel">取消</button></div>`, a => {
+    <div class="row" style="justify-content:flex-end;margin-top:12px"><button class="btn" data-a="dim">🌙 螢幕變暗</button><button class="btn" data-a="cancel">取消</button></div>`, a => {
+    if (a === "dim") undim = dimScreen(() => `${$("#pbar")?.style.width || "0%"} 處理中`);
     if (a === "cancel") { cancelled = true; try { worker?.terminate(); } catch {} try { aborter?.(); } catch {} close(); toast("已取消"); }
   });
+  const close = () => { try { undim?.(); } catch {} close0(); };
   const addStep = (k, t) => { const ul = $("#steps"); if (ul && !ul.querySelector(`[data-k="${k}"]`)) ul.insertAdjacentHTML("beforeend", `<li data-k="${k}">${t}</li>`); };
   const stepOn = k => document.querySelectorAll(".steps li").forEach(li => { if (li.dataset.k === k) li.className = "on"; else if (li.className === "on") li.className = "ok"; });
   const prog = (p, t) => { const b = $("#pbar"); if (b) b.style.width = Math.round(p * 100) + "%"; if (t != null && $("#ptxt")) $("#ptxt").textContent = t; };
@@ -776,6 +839,8 @@ async function processMeeting(m, { auto = false, asr = false, translate = false,
   if (translate || (auto && S.autoTranslate)) addStep("tr", "翻譯成中文");
   if (summary) addStep("sum", useClaude ? "整理重點、決議與待辦" : "摘錄重點、決議與待辦（直接引用原文）");
   let wakeLock = null; try { wakeLock = await navigator.wakeLock?.request("screen"); } catch {}
+  const reWake = async () => { if (document.visibilityState === "visible") try { wakeLock = await navigator.wakeLock?.request("screen"); } catch {} };
+  document.addEventListener("visibilitychange", reWake);
 
   try {
     const work = structuredClone(m);
@@ -807,19 +872,28 @@ async function processMeeting(m, { auto = false, asr = false, translate = false,
       // 一次只送約 28 秒給模型；在最安靜的地方切開，太安靜（沒人說話）的段落直接略過，避免模型「編造」文字
       const SR16 = 16000, WIN = 28 * SR16, total = audio.length;
       const noise = Math.max(0.002, Math.min(0.01, rmsOf(audio, 0, total, 50) * 0.12));
-      const segs = []; let pos = 0, n = 0;
-      prog(0, "辨識中…");
+      // 中斷續做：每辨識完一段就存進度；手機鎖定或 App 被關掉後，下次從中斷處接著辨識
+      const ckKey = `${S.whisperModel}|${m.lang}|${total}`;
+      const ck = m.asrCk?.key === ckKey ? m.asrCk : null;
+      const segs = ck ? [...ck.segs] : []; let pos = ck ? ck.pos : 0, n = 0, prevLang = ck?.prev || null;
+      if (ck) toast(`從上次中斷處（${fmtT(pos / SR16)}）繼續辨識`, 3500);
+      const detect = L.whisper ? null : DETECT_CODES;
+      prog(pos / total, "辨識中…");
       while (pos < total) {
         if (cancelled) return null;
         let end = Math.min(total, pos + WIN);
         if (end < total) end = quietestCut(audio, end - 4 * SR16, end);
         if (rmsOf(audio, pos, end, 4) > noise) {
           const slice = audio.slice(pos, end);
-          const r = await ask({ type: "chunk", id: n++, audio: slice, offset: pos / SR16, language: L.whisper }, [slice.buffer]);
+          const r = await ask({ type: "chunk", id: n++, audio: slice, offset: pos / SR16, language: L.whisper,
+            detect, prefer: ZH_DEVICE ? "zh" : null, prev: prevLang }, [slice.buffer]);
+          if (r.lang) prevLang = r.lang;
           segs.push(...r.segments);
         }
         pos = end;
         prog(pos / total, `辨識中… ${fmtT(pos / SR16)} / ${fmtT(total / SR16)}`);
+        m.asrCk = { key: ckKey, pos, segs, prev: prevLang };
+        await DB.put({ ...(await DB.get(m.id)), asrCk: m.asrCk }).catch(() => {});
       }
       audio = null;
       worker.terminate(); worker = null;
@@ -831,7 +905,7 @@ async function processMeeting(m, { auto = false, asr = false, translate = false,
         const text = lang === "zh" && m.lang !== "cmn-Hans-CN" ? await toTW(s.text) : s.text;
         work.segments.push({ id: i + 1, t: s.t, end: s.end, text, lang });
       }
-      work.engine = "whisper"; delete work.summary; work.polished = false; delete work.crash;
+      work.engine = "whisper"; delete work.summary; work.polished = false; delete work.crash; delete work.asrCk; delete m.asrCk;
       if (!work.segments.length) throw new Error("沒有辨識到任何語音（可能是錄音太小聲或沒有聲音）。");
     }
     for (const s of work.segments) if (!s.lang) s.lang = detectSegLang(s.text, work.lang);
@@ -893,6 +967,8 @@ async function processMeeting(m, { auto = false, asr = false, translate = false,
   } finally {
     try { worker?.terminate(); } catch {}
     try { wakeLock?.release(); } catch {}
+    document.removeEventListener("visibilitychange", reWake);
+    try { undim?.(); } catch {}
     clearBusy();
   }
 }
@@ -1169,6 +1245,29 @@ function friendlyError(e, A) {
   return e.message || String(e);
 }
 
+// ---------- 段落：把辨識出來的短句接成段落 ----------
+// 換段的時機：語言改變、停頓超過 4 秒、使用者標記重點，或段落夠長且剛好講完一句
+// 段落裡兩句中文之間的標點：前一句沒有標點時，停頓長補「。」、短補「，」（語音辨識常不加標點）
+function zhJoint(prev, s, text) {
+  if (!prev || !s || !text || !/[\p{L}\p{N}]$/u.test(text)) return "";
+  return (s.t - (prev.end ?? prev.t)) > 0.8 ? "。" : "，";
+}
+const endMark = p => { const z = (p.segs.at(-1).zh ?? p.segs.at(-1).text).trim(); return /[\p{L}\p{N}]$/u.test(z) ? "。" : ""; };
+function paragraphs(m) {
+  const items = [...(m.segments || []).map(s => ({ t: s.t, s })), ...(m.markers || []).map(k => ({ t: k.t, marker: true }))].sort((a, b) => a.t - b.t);
+  const out = []; let cur = null, len = 0;
+  for (const it of items) {
+    if (it.marker) { out.push({ marker: true, t: it.t }); cur = null; continue; }
+    const s = it.s, lang = s.lang || "zh", prev = cur?.segs.at(-1);
+    const txt = s.zh ?? s.text;
+    const endSent = prev && (/[。！？.!?…」]$/.test((prev.zh ?? prev.text).trim()) || (s.t - (prev.end ?? prev.t)) > 0.8);
+    const brk = !cur || cur.lang !== lang || (s.t - (prev.end ?? prev.t)) > 4 || (len > 160 && endSent) || len > 320;
+    if (brk) { cur = { t: s.t, lang, segs: [] }; out.push(cur); len = 0; }
+    cur.segs.push(s); len += (txt || "").length;
+  }
+  return out;
+}
+
 // ================= 匯出 =================
 function buildText(m, fmt) {
   const md = fmt === "md", sm = m.summary;
@@ -1195,15 +1294,17 @@ function buildText(m, fmt) {
   if (m.notes) out.push(H("筆記"), m.notes, "");
   if (m.segments?.length) {
     const bi = m.segments.some(s => s.lang && s.lang !== "zh" && s.zh);
-    out.push(H(bi ? "會議逐字稿（中文／原文對照）" : "會議逐字稿"));
-    const items = [...m.segments.map(s => ({ t: s.t, s })), ...(m.markers || []).map(k => ({ t: k.t }))].sort((a, b) => a.t - b.t);
-    for (const it of items) {
-      if (!it.s) { out.push(`[${fmtT(it.t)}] ★ 標記重點`); continue; }
-      const s = it.s, foreign = s.lang && s.lang !== "zh";
-      if (s.zh || !s.zhCont) out.push(`[${fmtT(s.t)}] ${s.zh || s.text}`);
-      if (foreign && s.zh != null) out.push(`${md ? "> " : "         "}${langName(s.lang)}：${s.text}`);
+    out.push(H(bi ? "會議逐字稿（中文／原文對照）" : "會議逐字稿"), "");
+    for (const p of paragraphs(m)) {
+      if (p.marker) { out.push(`[${fmtT(p.t)}] ★ 標記重點`, ""); continue; }
+      const foreign = p.lang !== "zh", sep = foreign && !/^(ja|th)$/.test(p.lang) ? " " : "";
+      const zhLine = p.segs.some(s => s.zh != null) || !foreign
+        ? p.segs.map((s, i) => { const z = (s.zh ?? (s.zhCont ? "" : s.text)).trim(); return z + zhJoint(s, p.segs[i + 1], z); }).join("") + (p.lang === "zh" ? endMark(p) : "")
+        : p.segs.map(s => s.text).join(sep);
+      out.push(`[${fmtT(p.t)}] ${zhLine}`);
+      if (foreign && p.segs.some(s => s.zh != null)) out.push(`${md ? "> " : ""}${langName(p.lang)}原文：${p.segs.map(s => s.text).join(sep)}`);
+      out.push("");
     }
-    out.push("");
   }
   out.push(md ? "---" : "────────", `由「會議記錄」v${APP_VERSION} 產生・${fmtDate(new Date().toISOString())}${sm ? (sm.method === "extractive" ? "・重點為逐字稿原句摘錄" : "・重點由 AI 依逐字稿整理，僅供參考") : ""}`);
   return out.join("\n");

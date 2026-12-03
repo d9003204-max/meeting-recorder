@@ -214,6 +214,27 @@ audio{width:100%;margin-top:12px;height:40px}
   .card{border:0;box-shadow:none}
   .tseg{break-inside:avoid}
 }
+/* 段落檢視 */
+.tx.para{padding:6px 4px}
+.pblk{padding:10px 14px;scroll-margin-top:80px}
+.pblk + .pblk{border-top:1px solid var(--line)}
+.phead{display:flex;align-items:center;gap:8px;margin-bottom:2px}
+.phead .tm,.pmark .tm{font-family:var(--f-mono);font-size:12px;color:var(--muted);background:none;border:0;padding:0}
+.ptag{font-size:11px;color:var(--brand);border:1px solid var(--line);border-radius:999px;padding:0 7px}
+.ptxt{margin:0;font-size:16.5px;line-height:1.9;word-break:break-word}
+.porig{margin:6px 0 0;font-size:14px;line-height:1.65;color:var(--muted)}
+.ptxt .s,.porig .s{border-radius:4px;cursor:pointer;outline:none}
+.ptxt .s.now,.porig .s.now{background:var(--hl)}
+.ptxt .s.flash,.porig .s.flash{animation:flash 1.6s}
+.s[contenteditable="true"]{background:var(--surface-2);cursor:text;box-shadow:0 0 0 1px var(--line)}
+.pmark{padding:6px 14px;color:var(--accent);font-weight:700;font-size:14px;display:flex;gap:8px;align-items:center}
+.live .flow{margin:0;line-height:1.85}
+.live .mk{color:var(--accent);font-weight:700}
+/* 螢幕變暗（省電，持續錄音） */
+.dim{position:fixed;inset:0;z-index:9999;background:#000;color:#555;display:flex;align-items:flex-start;justify-content:center;touch-action:manipulation;user-select:none;-webkit-user-select:none}
+.dim .dt{position:absolute;font:600 28px var(--f-mono);text-align:center;transition:top 1s,left 1s}
+.dim .dt small{display:block;font:13px system-ui;color:#444;margin-top:6px}
+.dim .dt i{display:inline-block;width:8px;height:8px;border-radius:50%;background:#7f1d1d;margin-right:8px;vertical-align:middle}
 </style>
 </head>
 <body>
