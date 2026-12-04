@@ -1,6 +1,6 @@
 // 會議錄音轉寫 — 單頁 PWA。資料全部存在本機 IndexedDB；只有「翻譯／摘要」時才把文字送到 Claude API。
-export const APP_VERSION = "1.4.0";
-export const APP_RELEASED = "2026-12-03";
+export const APP_VERSION = "1.5.0";
+export const APP_RELEASED = "2026-12-04";
 
 import { extractiveSummary } from "./local-summary.js";
 import { polishZh, applyGlossary, numberMismatch, buildUnits, distribute } from "./zh-polish.js";
@@ -11,8 +11,8 @@ const OPENCC_URL = "https://cdn.jsdelivr.net/npm/opencc-js@1.0.5/dist/umd/cn2t.j
 // ---------- 語言 ----------
 // mode: polish = 已是中文，只做校對與標點；translate = 翻譯成繁體中文
 const LANGS = [
-  { code: "zh-TW", name: "中文／台語（可夾雜英文）", whisper: "chinese", mode: "polish" },
-  { code: "auto", name: "自動偵測（多國語言會議，每 30 秒判斷一次）", whisper: null, mode: "translate" },
+  { code: "auto", name: "自動偵測：中文、台語、英文、日文…（建議）", whisper: null, mode: "translate" },
+  { code: "zh-TW", name: "只有中文／台語（全程不會出現外語時）", whisper: "chinese", mode: "polish" },
   { code: "cmn-Hans-CN", name: "中文（簡體／中國）", whisper: "chinese", mode: "polish" },
   { code: "yue-Hant-HK", name: "粵語（廣東話）", whisper: "chinese", mode: "translate" },
   { code: "nan-TW", name: "台語為主（以中文字記錄）", whisper: "chinese", mode: "polish", sr: "zh-TW" },
@@ -57,15 +57,14 @@ function langStats(segs) {
   return Object.entries(n).map(([k, v]) => ({ k, pct: Math.round(v / Math.max(1, tot) * 100) })).filter(x => x.pct >= 3).sort((a, b) => b.pct - a.pct);
 }
 const statsLabel = m => (m.langStats?.length ? m.langStats.map(x => `${langName(x.k)} ${x.pct}%`).join("・") : langOf(m.lang).name);
-// 免金鑰翻譯用的語言代碼（NLLB-200）與模型
-const NLLB = { en: "eng_Latn", ja: "jpn_Jpan", ko: "kor_Hang", vi: "vie_Latn", th: "tha_Thai", id: "ind_Latn", ms: "zsm_Latn", fil: "tgl_Latn",
-  fr: "fra_Latn", de: "deu_Latn", es: "spa_Latn", it: "ita_Latn", pt: "por_Latn", ru: "rus_Cyrl", ar: "arb_Arab", hi: "hin_Deva" };
 const IS_IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
 // iPhone 記憶體有限：其他語言先用小模型翻成英文，再翻成中文（一次只載入一個約 100MB 的模型）
 const OPUS_TO_EN = { ja: "Xenova/opus-mt-ja-en", ko: "Xenova/opus-mt-ko-en", vi: "Xenova/opus-mt-vi-en", id: "Xenova/opus-mt-id-en", th: "Xenova/opus-mt-th-en",
   fr: "Xenova/opus-mt-fr-en", de: "Xenova/opus-mt-de-en", es: "Xenova/opus-mt-es-en", it: "Xenova/opus-mt-it-en", ru: "Xenova/opus-mt-ru-en",
   ar: "Xenova/opus-mt-ar-en", hi: "Xenova/opus-mt-hi-en" };
-const LOCAL_MT = { en: { model: "Xenova/opus-mt-en-zh", size: "約 100 MB" }, multi: { model: "Xenova/nllb-200-distilled-600M", size: "約 600 MB 以上" } };
+// 多語翻譯（電腦）：M2M100。實測 NLLB 會把「需要再檢討」翻成「沒有任何問題」，意思相反，所以不用。
+const LOCAL_MT = { en: { model: "Xenova/opus-mt-en-zh", size: "約 110 MB" }, multi: { model: "Xenova/m2m100_418M", size: "約 630 MB" } };
+const M2M = { en: "en", ja: "ja", ko: "ko", vi: "vi", th: "th", id: "id", ms: "ms", fil: "tl", fr: "fr", de: "de", es: "es", it: "it", pt: "pt", ru: "ru", ar: "ar", hi: "hi" };
 const langOf = code => LANGS.find(l => l.code === code) || LANGS[0];
 
 const MODELS = [
@@ -77,8 +76,8 @@ const MODELS = [
 const DETECT_CODES = ["zh", "en", "ja", "ko", "vi", "th", "id", "ms", "tl", "fr", "de", "es", "it", "pt", "ru", "ar", "hi"];
 const WHISPER_MODELS = [
   { id: "onnx-community/whisper-tiny", name: "省記憶體（約 40MB，準確度較低）" },
-  { id: "onnx-community/whisper-base", name: "標準（約 80MB，建議）" },
-  { id: "onnx-community/whisper-small", name: "精準（約 250MB，iPhone 可能記憶體不足）" },
+  { id: "onnx-community/whisper-base", name: "標準（約 80MB，較快，中文台語準確度普通）" },
+  { id: "onnx-community/whisper-small", name: "精準（約 250MB，建議；中文、台語明顯較準）" },
 ];
 const BITRATES = [
   { v: 16000, name: "精簡 16 kbps（約 7 MB／小時）" },
@@ -88,8 +87,8 @@ const BITRATES = [
 
 // ---------- 設定 ----------
 const ZH_DEVICE = /^zh/i.test(navigator.language || "") || (navigator.languages || []).some(l => /^zh/i.test(l));
-const DEFAULTS = { engine: "auto", autoTranslate: false, apiKey: "", model: "claude-opus-5-5", lang: ZH_DEVICE ? "zh-TW" : "auto", bitrate: 24000, liveSR: true, autoProcess: true,
-  whisperModel: "onnx-community/whisper-base", glossary: "", theme: "auto", sort: "date-desc", recentLocs: [] };
+const DEFAULTS = { engine: "auto", autoTranslate: false, apiKey: "", model: "claude-opus-5-5", lang: "auto", bitrate: 24000, liveSR: true, autoProcess: true,
+  whisperModel: "onnx-community/whisper-small", glossary: "", theme: "auto", sort: "date-desc", recentLocs: [] };
 function loadSettings() { try { return { ...DEFAULTS, ...JSON.parse(localStorage.getItem("mr.settings") || "{}") }; } catch { return { ...DEFAULTS }; } }
 let S = loadSettings();
 function saveSettings() { try { localStorage.setItem("mr.settings", JSON.stringify(S)); } catch {} applyTheme(); }
@@ -97,7 +96,14 @@ function applyTheme() { if (S.theme === "auto") document.documentElement.removeA
 applyTheme();
 if (!S.v12) { S.v12 = true; saveSettings(); }
 // v1.4：舊版「自動偵測」會把中文、台語誤辨識成英文；中文手機改回預設「中文／台語」（多國語言會議仍可選自動偵測）
-if (!S.v14) { if (S.lang === "auto" && ZH_DEVICE) S.lang = "zh-TW"; S.v14 = true; saveSettings(); }
+if (!S.v14) { S.v14 = true; saveSettings(); }
+// v1.5：實測發現固定中文會把英文、日文辨識成亂碼；自動偵測（偏向中文）四種語言都正確，所以改回自動偵測。
+// 辨識模型改用「精準」：實測中文、台語準確度明顯比「標準」好。
+if (!S.v15) {
+  if (S.lang === "zh-TW") S.lang = "auto";
+  if (S.whisperModel === "onnx-community/whisper-base") S.whisperModel = "onnx-community/whisper-small";
+  S.v15 = true; saveSettings();
+}
 
 // ---------- IndexedDB ----------
 let dbp;
@@ -176,13 +182,15 @@ const I = {
 const HALLUCINATIONS = [
   /字幕(由|提供|製作|志願者)/, /請不吝點(贊|讚)/, /(訂閱|點贊|點讚).*(轉發|打賞|分享)/, /明鏡(與|和)點點/, /中文字幕/,
   /^(謝謝|感謝)(大家|各位)?(的)?(觀看|收看|收聽|觀賞)[。！!\s]*$/, /thanks? (you )?for watching/i, /please subscribe/i,
-  /amara\.org/i, /ご視聴ありがとうございました/, /시청해 ?주셔서 감사합니다/, /^\s*[\p{P}\p{S}\s]*\s*$/u,
+  /請點(贊|讚)|點(贊|讚)訂閱|訂閱.*(頻道|按鈕)|(喜歡|支持).*請.*(訂閱|點)/, /amara\.org/i, /ご視聴ありがとうございました/, /시청해 ?주셔서 감사합니다/, /^\s*[\p{P}\p{S}\s]*\s*$/u,
 ];
 function cleanSegments(segs) {
   const out = [];
   for (const s of segs) {
     let text = (s.text || "").replace(/\s+/g, " ").trim();
     text = text.replace(/(.{2,24}?)\1{3,}/gu, "$1");       // 迴圈重複 → 只留一次
+    text = text.replace(/(\S)\1{4,}/gu, "$1");              // 單字重複（例如「牛牛牛牛…」「點點點…」）
+    if ((s.text || "").length > 40 && text.length < (s.text || "").length * 0.3) continue;   // 大半是重複迴圈：整段不可信，捨棄
     if (!text || HALLUCINATIONS.some(r => r.test(text))) continue;
     if (out.length && out[out.length - 1].text === text) continue; // 連續重複
     out.push({ ...s, text });
@@ -243,7 +251,10 @@ $("#newRecBtn").onclick = () => {
   }
   go("#/rec");
 };
-$("#importBtn").onclick = () => $("#fileIn").click();
+$("#importBtn").onclick = () => {
+  let seen = true; try { seen = !!localStorage.getItem("mr.vmSeen"); localStorage.setItem("mr.vmSeen", "1"); } catch {}
+  if (IS_IOS && !seen) voiceMemoGuide(); else $("#fileIn").click();
+};
 
 async function route() {
   if (cleanup) { const c = cleanup; cleanup = null; await c(); }
@@ -353,7 +364,7 @@ async function renderRecord() {
       <div class="ctrls" id="ctrls"></div>
       <div class="row" id="dimRow" style="justify-content:center;margin-top:10px" hidden><button class="btn" id="bDim">🌙 螢幕變暗（省電，持續錄音）</button></div>
       <div class="small muted" style="text-align:center;margin-top:8px" id="bgHint">${IS_IOS
-        ? "要關螢幕時請按「螢幕變暗」：畫面全黑但持續錄音。iPhone 的網頁 App 在按電源鍵鎖定或切到其他 App 後會被系統暫停錄音。"
+        ? `iPhone 鎖定螢幕後網頁 App 無法錄音。要省電請按「螢幕變暗」；要真的關螢幕錄，<a href="#" id="vmLink">改用語音備忘錄錄音再匯入</a>。`
         : "可以關螢幕或切到其他 App，錄音會在背景持續（少數省電設定較嚴的手機例外）；也可以按「螢幕變暗」。"}</div>
     </div>
     <div class="card live" id="live" hidden></div>`;
@@ -380,6 +391,7 @@ async function renderRecord() {
       <div><button class="bigbtn stop" id="bStop" aria-label="停止並儲存">${I.stop}</button><div class="ctrl-l">停止並儲存</div></div>
       <div><button class="bigbtn sec" id="bMark" aria-label="標記重點" style="color:var(--accent)">${I.star}</button><div class="ctrl-l">標記重點</div></div>`;
     $("#dimRow").hidden = st.phase === "idle";
+    $("#vmLink") && ($("#vmLink").onclick = e => { e.preventDefault(); voiceMemoGuide(); });
     $("#bDim").onclick = () => { st.undim = dimScreen(() => `${fmtT(elapsed())} ${st.phase === "paused" ? "已暫停" : "錄音中"}`); };
     $("#bStart") && ($("#bStart").onclick = start);
     $("#bPause") && ($("#bPause").onclick = togglePause);
@@ -568,8 +580,23 @@ $("#fileIn").onchange = async e => {
   const m = { id, createdAt: new Date(f.lastModified || Date.now()).toISOString(), title: f.name.replace(/\.[^.]+$/, ""), location: "", lang: S.lang,
     attendees: "", duration: dur, size: f.size, mime: f.type, segments: [], markers: [], status: "done", imported: true, glossary: S.glossary };
   await DB.putAudio(id, f); await DB.put(m);
-  go(`#/m/${id}`);
+  go(`#/m/${id}?auto=1`);   // 匯入後自動轉文字、整理重點（可在設定關閉）
 };
+
+// iPhone 關螢幕錄音：網頁 App 在 iPhone 鎖定後會被系統停止收音（Apple 的限制），
+// 改用內建「語音備忘錄」錄（鎖定也會持續錄），錄完匯入這裡轉文字、翻譯、整理重點。
+function voiceMemoGuide() {
+  sheet(`<h3>🔒 關螢幕也要錄音（iPhone）</h3>
+    <div class="small" style="line-height:1.8">iPhone 不允許網頁 App 在鎖定螢幕後繼續使用麥克風。要關螢幕錄很久的會議，請這樣做：
+    <ol style="padding-left:20px;margin:8px 0">
+      <li>打開 iPhone 內建的「<b>語音備忘錄</b>」App，按紅色按鈕開始錄音，<b>可以直接鎖定螢幕</b>。</li>
+      <li>會議結束後按停止，點那筆錄音的「⋯」→「<b>分享</b>」→「<b>儲存到檔案</b>」。</li>
+      <li>回到這個 App，按「<b>匯入音檔</b>」選剛才的檔案，就會自動轉文字、判斷語言、翻譯成中文、整理重點。</li>
+    </ol>
+    不需要關螢幕時，直接用本 App 錄音也可以；想省電可按「🌙 螢幕變暗」（畫面全黑但持續錄音）。Android 手機可以直接關螢幕錄音。</div>
+    <div class="row" style="margin-top:12px;justify-content:flex-end"><button class="btn" data-a="x">知道了</button><button class="btn primary" data-a="imp">匯入音檔</button></div>`,
+    (a, close) => { close(); if (a === "imp") $("#fileIn").click(); });
+}
 
 // ================= 詳細頁 =================
 async function renderDetail(idWithQ) {
@@ -708,7 +735,10 @@ async function renderDetail(idWithQ) {
     $("#goAll") && ($("#goAll").onclick = () => run({ auto: true }));
     view.querySelectorAll("[data-crash]").forEach(b => b.onclick = async () => {
       const a = b.dataset.crash; delete m.crash; await save();
-      if (a === "tiny") { S.whisperModel = "onnx-community/whisper-tiny"; saveSettings(); toast("已改用省記憶體辨識模型"); run({ asr: true, summary: true }); }
+      if (a === "tiny") {   // 一次降一級：精準 → 標準 → 省記憶體
+        S.whisperModel = S.whisperModel.endsWith("small") ? "onnx-community/whisper-base" : "onnx-community/whisper-tiny"; saveSettings();
+        toast(`已改用${S.whisperModel.endsWith("base") ? "標準" : "省記憶體"}辨識模型`); run({ asr: true, summary: true });
+      }
       else if (a === "sum") run({ summary: true });
       else if (a === "tr") run({ translate: true, summary: true });
       else if (a === "resume") run({ asr: true, summary: true });
@@ -902,7 +932,7 @@ async function processMeeting(m, { auto = false, asr = false, translate = false,
       work.segments = [];
       for (const [i, s] of cleaned.entries()) {
         const lang = detectSegLang(s.text, m.lang);
-        const text = lang === "zh" && m.lang !== "cmn-Hans-CN" ? await toTW(s.text) : s.text;
+        const text = lang === "zh" ? polishZh(m.lang !== "cmn-Hans-CN" ? await toTW(s.text) : s.text, s.text, { end: false }) : s.text;   // 中文：繁體、台灣用語、全形標點
         work.segments.push({ id: i + 1, t: s.t, end: s.end, text, lang });
       }
       work.engine = "whisper"; delete work.summary; work.polished = false; delete work.crash; delete work.asrCk; delete m.asrCk;
@@ -1013,14 +1043,19 @@ function splitForMT(text) {
 async function builtinTranslate(pieces, iso, prog, isCancelled) {
   // Chrome 等瀏覽器內建的翻譯（快、免下載大模型）；iPhone Safari 目前沒有，會改用下方的手機模型
   if (!("Translator" in self) || !iso) return null;
-  const av = await self.Translator.availability({ sourceLanguage: iso, targetLanguage: "zh" });
-  if (av === "unavailable") return null;
-  const t = await self.Translator.create({ sourceLanguage: iso, targetLanguage: "zh",
-    monitor(m) { m.addEventListener("downloadprogress", e => prog(e.loaded * 0.99, "下載瀏覽器內建翻譯…")); } });
+  // 內建翻譯有時會卡住不回應（例如語言包下載不下來）：每一步都設時限，逾時就改用手機上的翻譯模型，不會一直停在「準備中」
+  const limit = (p, ms) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error("timeout")), ms))]);
+  let t;
+  try {
+    const av = await limit(self.Translator.availability({ sourceLanguage: iso, targetLanguage: "zh" }), 5000);
+    if (av === "unavailable") return null;
+    t = await limit(self.Translator.create({ sourceLanguage: iso, targetLanguage: "zh",
+      monitor(m) { m.addEventListener("downloadprogress", e => prog(e.loaded * 0.99, "下載瀏覽器內建翻譯…")); } }), av === "available" ? 15000 : 90000);
+  } catch { return null; }
   const out = [];
   for (let i = 0; i < pieces.length; i++) {
     if (isCancelled()) throw new Error("cancelled");
-    out.push(await t.translate(pieces[i]));
+    try { out.push(await limit(t.translate(pieces[i]), 30000)); } catch { try { t.destroy(); } catch {} return null; }
     prog((i + 1) / pieces.length, `翻譯中… ${i + 1} / ${pieces.length} 句`);
   }
   try { t.destroy(); } catch {}
@@ -1042,7 +1077,7 @@ function runMT(model, pieces, src, prog, setWorker) {
       else if (d.type === "error") { w.terminate(); rej(new Error("手機上翻譯失敗：" + d.message)); }
     };
     w.onerror = e => { w.terminate(); rej(new Error("無法載入翻譯程式：" + (e.message || "請確認網路連線後再試"))); };
-    w.postMessage({ type: "translate", texts: pieces, model, src, tgt: src ? "zho_Hans" : undefined });
+    w.postMessage({ type: "translate", texts: pieces, model, src, tgt: src ? (/nllb/.test(model) ? "zho_Hans" : "zh") : undefined });
   });
 }
 // 依每段偵測到的語言分組翻譯：中文段落只整理標點用語；外語先把被切斷的句子接回整句再翻，翻完潤飾成通順的台灣中文
@@ -1063,7 +1098,7 @@ async function localTranslate(work, prog, setWorker, isCancelled) {
     units.forEach((u, i) => { for (const piece of splitForMT(srcOf(u))) { pieces.push(piece); owner.push(i); } });
     let out = null, engine = "browser";
     try { out = await builtinTranslate(pieces, lang, p2, isCancelled); } catch (e) { if (e.message === "cancelled") throw e; out = null; }
-    if (!out && lang !== "en" && (IS_IOS || !NLLB[lang])) {
+    if (!out && lang !== "en" && (IS_IOS || !M2M[lang])) {
       // iPhone：外語 → 英文 → 中文，兩個小模型輪流載入，避免記憶體不足
       const m1 = OPUS_TO_EN[lang];
       if (!m1) throw new Error(`${langName(lang)}在 iPhone 上無法離線翻譯（模型太大）。可在設定填入 Claude 金鑰來翻譯。`);
@@ -1074,7 +1109,7 @@ async function localTranslate(work, prog, setWorker, isCancelled) {
       engine = `${m1} → ${LOCAL_MT.en.model}`;
     }
     if (!out) {
-      const src = NLLB[lang]; if (!src) continue;          // 不支援的語言：保持未翻譯
+      const src = M2M[lang]; if (!src) continue;           // 不支援的語言：保持未翻譯
       const isEn = lang === "en";
       let cfg = isEn ? LOCAL_MT.en : LOCAL_MT.multi;
       if (!confirmDownload(cfg.model, `${langName(lang)}翻譯模型（${cfg.size}）`)) throw new Error("cancelled");
